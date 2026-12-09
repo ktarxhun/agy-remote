@@ -1,0 +1,11 @@
+{
+  "name": "agyremote-edge-assetlinks",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test src/index.test.ts",
+    "build": "node --no-warnings build.mjs",
+    "deploy": "node --no-warnings build.mjs && cf deploy --prebuilt"
+  }
+}

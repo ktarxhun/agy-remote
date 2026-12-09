@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "keys": {
+    "server_static_priv": "e0ff18b0b3876784b379ba2ed1fca02bd8a8493a64bdc83dd0d4fdb1debb5e5b",
+    "server_static_pub": "cdf000013b4f0f0d9006305adf56ef89b45d00cdcb7904fc39944b8fd22c3c1d",
+    "server_eph_priv": "d09f67ed2c89e92e23c4147b25e3f56865e1fc2a55139d7157d586cf97213a71",
+    "server_eph_pub": "c9f1d9c1a64408c803fe13722216fd8bb6c4771a6d13b25eb44eca5809ba7615",
+    "client_static_priv": "20edb5e6ad9a16f60e79374eeb7d88ab9c4ac7d72f25bc45778c5e1eea35c46c",
+    "client_static_pub": "1b482c5d3d72fa8238d5706259dab7d216f3e6fe680654a7237bd34af9b0c07d",
+    "client_eph_priv": "187d4d427ca35f76d72d696e7fcdd3af714937d13cd00cf2bbfd1cb36d802e66",
+    "client_eph_pub": "194806249a6cecffeb278fd53984644c348ee7f7705f1ee8a7e623de21841021"
+  },
+  "pairing": {
+    "pair_token": "7518a477b192f463d22de57fa8d35d4d3b40c7f95023d6d7f8ebdbcdcb580ae7",
+    "pair_eph_priv": "20f17410c446a2628fc0c2cb2d2bcccea4862fc02723c2658413d5217a6d157c",
+    "pair_eph_pub": "da386dcd366b3ff3710e204ce1ab687f79d49bfd42fbb9ae4da857d031de565e",
+    "pair_nonce": "004f29652e30f798fa6ebb7c",
+    "plaintext_utf8": "{\"device_name\":\"Pixel 9 Pro\",\"protocol\":1}",
+    "envelope": "da386dcd366b3ff3710e204ce1ab687f79d49bfd42fbb9ae4da857d031de565e004f29652e30f798fa6ebb7cb5298811c111b6072f264b35f851998c01b4fdd6ff587ba7b36346386606d560e073492dd67f45715f4f25ac98797067670c14f0c87489a2a2de"
+  },
+  "handshake": {
+    "device_id": "dev-pixel9-vector",
+    "challenge": "dbb7d5e5cf21f1e22e070f23c8d8cc6fd32f521d8e06e70bd3aacf591a5a03dd",
+    "k_c2s": "d0e1981212045a53cd485b20ca586fe3d87ece1884a783d9c6fa4d36a54af805",
+    "k_s2c": "f8326d69c353b507c6c2d4e80e84cc22461f2d4a60a348669bdc74ee2cd9c094",
+    "k_tag": "e69e93c14211741d9c34545ee0f56fdfb314fff195981cb6e56c81d0f6be9a8f",
+    "handshake_tag": "92e39cbef8335ced7d39ba158fe92fc4ed6bb904e6194cadb096ce9359ce6cc9"
+  },
+  "frames": {
+    "sid": "ws-sess-vector-0001",
+    "c2s_seq0_plaintext_utf8": "{\"assertion\":\"webauthn-vector-payload\"}",
+    "c2s_seq0_frame": "0000000000000000d8bb65f3a5e8fef69e5678094649221f17465247c4209fc1c10e508e31f7a08e05668029dd09dcf9bbd6daa953f2e7e2b47139e53c3a7a",
+    "c2s_seq1_plaintext_utf8": "{\"type\":\"request\",\"id\":\"rpc-1\",\"method\":\"sessions.list\",\"params\":{}}",
+    "c2s_seq1_frame": "00000000000000019e40f2725a01ee24a6040c94addcf449025c0e193ff28aa242c0ee6a81034f606033c1f6a1d772e48775622f867a214e71b240b8982b57b11963b6453be401b0fd232469d215886a41a6083f93511d84039e0fb0",
+    "s2c_seq1_plaintext_utf8": "{\"type\":\"response\",\"id\":\"rpc-1\",\"result\":{\"sessions\":[]}}",
+    "s2c_seq1_frame": "00000000000000010752ab9d49b7cf9207bb1d2db0531d356f28394b4845cd5bf42e318b1a9b767cfbb69d81aafe588348d2dd46eeaf69ed70c986a52990ff4587ae1577545b10c5b4fcad333793889a8f"
+  },
+  "subkey": {
+    "root_key": "d0e1981212045a53cd485b20ca586fe3d87ece1884a783d9c6fa4d36a54af805",
+    "info": "agyremote-v1-ws-c2s:ws-sess-vector-0002",
+    "derived_key": "0cf4dfabf843008c7403f9f1c857f36ae42ac2af668e4cd6597505a346a6ccd4"
+  }
+}

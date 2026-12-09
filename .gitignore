@@ -1,0 +1,14 @@
+.superpowers/
+*.jks
+*.keystore
+signing.properties
+local.properties
+android/.gradle/
+android/.kotlin/
+android/app/build/
+daemon/bin/
+*.env
+state.json
+.cloudflare/
+node_modules/
+edge-assetlinks/dist/

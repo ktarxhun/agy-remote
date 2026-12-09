@@ -1,0 +1,13 @@
+[Unit]
+Description=AgyRemote Cloudflare Named Tunnel (rc.example.com)
+After=default.target agy-remote-daemon.service
+Wants=agy-remote-daemon.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/cloudflared --no-autoupdate tunnel --config %h/.config/agy-remote/cloudflared-config.yml run
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

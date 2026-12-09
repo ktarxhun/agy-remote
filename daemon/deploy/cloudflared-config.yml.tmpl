@@ -1,0 +1,7 @@
+tunnel: {{TUNNEL_UUID}}
+credentials-file: {{HOME}}/.cloudflared/{{TUNNEL_UUID}}.json
+
+ingress:
+  - hostname: rc.example.com
+    service: http://127.0.0.1:44290
+  - service: http_status:404
