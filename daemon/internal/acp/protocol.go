@@ -23,11 +23,12 @@ const (
 	// ProtocolVersion is the ACP JSON-RPC protocol version spoken by this package.
 	ProtocolVersion = 1
 	// RingBufferCapacity is the number of recent events retained per thread for replay.
-	RingBufferCapacity = 500
+	RingBufferCapacity = 4096
 )
 
 // Event kind constants emitted in SessionEvent.Kind.
 const (
+	EventUserMessage      = "user_message"
 	EventTextDelta        = "text_delta"
 	EventThoughtDelta     = "thought_delta"
 	EventToolCall         = "tool_call"

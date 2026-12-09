@@ -42,7 +42,7 @@ class AppPreferences(context: Context) {
     }
 
     fun setAutoLockMinutes(minutes: Int) {
-        prefs.edit().putInt(KEY_AUTO_LOCK_MINUTES, minutes.coerceAtLeast(0)).apply()
+        prefs.edit().putInt(KEY_AUTO_LOCK_MINUTES, minutes.coerceAtLeast(SessionController.AUTO_LOCK_OFF)).apply()
         _state.value = readSnapshot()
     }
 
@@ -83,7 +83,7 @@ class AppPreferences(context: Context) {
         return UserPreferencesState(
             themeMode = parsedTheme,
             autoLockMinutes = prefs.getInt(KEY_AUTO_LOCK_MINUTES, SessionController.DEFAULT_AUTO_LOCK_MINUTES)
-                .coerceAtLeast(0),
+                .coerceAtLeast(SessionController.AUTO_LOCK_OFF),
             foregroundServiceEnabled = prefs.getBoolean(KEY_FOREGROUND_SERVICE, true),
             notifyTurnDone = prefs.getBoolean(KEY_NOTIFY_TURN_DONE, true),
             notifyApproval = prefs.getBoolean(KEY_NOTIFY_APPROVAL, true),

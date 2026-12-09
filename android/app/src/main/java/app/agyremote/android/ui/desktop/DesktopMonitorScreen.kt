@@ -18,7 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -97,6 +97,7 @@ fun DesktopMonitorScreen(
         Json {
             ignoreUnknownKeys = true
             encodeDefaults = true
+            coerceInputValues = true
         }
     }
 
@@ -104,6 +105,7 @@ fun DesktopMonitorScreen(
     var isActiveLive by remember(conversation.id) { mutableStateOf(conversation.active) }
     var isLoading by remember(conversation.id) { mutableStateOf(true) }
     var errorMessage by remember(conversation.id) { mutableStateOf<String?>(null) }
+    var hasInitialScrolled by remember(conversation.id) { mutableStateOf(false) }
 
     fun loadTranscript() {
         scope.launch {
@@ -112,11 +114,12 @@ fun DesktopMonitorScreen(
             val params = DesktopTranscriptParams(convId = conversation.id, afterStep = -1)
             transport.rpc(RpcMethod.DESKTOP_TRANSCRIPT, json.encodeToJsonElement(params))
                 .onSuccess { elem ->
-                    val res = runCatching {
+                    runCatching {
                         json.decodeFromJsonElement(DesktopTranscriptResult.serializer(), elem)
-                    }.getOrNull()
-                    if (res != null) {
+                    }.onSuccess { res ->
                         entries = res.entries.sortedBy { it.stepIndex }
+                    }.onFailure { err ->
+                        errorMessage = "Transkript verisi okunamadı: ${err.message ?: "biçim hatası"}"
                     }
                     isLoading = false
                 }
@@ -151,7 +154,12 @@ fun DesktopMonitorScreen(
 
     LaunchedEffect(entries.size) {
         if (entries.isNotEmpty()) {
-            listState.animateScrollToItem(entries.lastIndex)
+            if (!hasInitialScrolled) {
+                hasInitialScrolled = true
+                listState.scrollToItem(entries.lastIndex)
+            } else {
+                listState.animateScrollToItem(entries.lastIndex)
+            }
         }
     }
 
@@ -338,7 +346,10 @@ fun DesktopMonitorScreen(
                         contentPadding = PaddingValues(14.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        items(entries, key = { "${conversation.id}_${it.stepIndex}" }) { entry ->
+                        itemsIndexed(
+                            items = entries,
+                            key = { idx, item -> "${conversation.id}_${idx}_${item.stepIndex}" }
+                        ) { _, entry ->
                             DesktopTranscriptCard(entry = entry)
                         }
                     }

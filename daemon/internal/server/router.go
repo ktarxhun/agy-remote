@@ -64,6 +64,8 @@ func NewServer(deps Deps) *Server {
 	mux.HandleFunc("/api/v1/pair/finish", s.requireAuthHandler(func(m *auth.Manager) http.HandlerFunc { return m.HandlePairFinish }))
 	mux.HandleFunc("/api/v1/auth/begin", s.requireAuthHandler(func(m *auth.Manager) http.HandlerFunc { return m.HandleAuthBegin }))
 	mux.HandleFunc("/api/v1/auth/finish", s.requireAuthHandler(func(m *auth.Manager) http.HandlerFunc { return m.HandleAuthFinish }))
+	mux.HandleFunc("/api/v1/auth/cookie/begin", s.requireAuthHandler(func(m *auth.Manager) http.HandlerFunc { return m.HandleAuthCookieBegin }))
+	mux.HandleFunc("/api/v1/auth/cookie/finish", s.requireAuthHandler(func(m *auth.Manager) http.HandlerFunc { return m.HandleAuthCookieFinish }))
 	mux.HandleFunc("/api/v1/auth/resume", s.handleAuthResume)
 	mux.HandleFunc("/api/v1/auth/logout", s.handleAuthLogout)
 	mux.HandleFunc("/ws", s.handleWS)

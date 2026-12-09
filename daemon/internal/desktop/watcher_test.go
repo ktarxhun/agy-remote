@@ -168,3 +168,90 @@ func TestWatcherStreamsNewJsonlLinesAndDetectsTurnCompletion(t *testing.T) {
 		t.Fatalf("watcher altered transcript on disk")
 	}
 }
+
+func TestWatcherSkipsZeroStepConversationsAndCapsOversizedTranscript(t *testing.T) {
+	brainDir := t.TempDir()
+
+	// 1. Zero-step conversation (empty transcript.jsonl) must be skipped by ListConversations.
+	emptyConv := "00000000-0000-0000-0000-000000000000"
+	emptyLogs := filepath.Join(brainDir, emptyConv, ".system_generated", "logs")
+	if err := os.MkdirAll(emptyLogs, 0o755); err != nil {
+		t.Fatalf("mkdir empty logs: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(emptyLogs, "transcript.jsonl"), []byte("\n  \n"), 0o600); err != nil {
+		t.Fatalf("write empty transcript: %v", err)
+	}
+
+	// 2. Oversized conversation (>5 MiB and >400 steps).
+	bigConv := "99999999-8888-7777-6666-555555555555"
+	bigLogs := filepath.Join(brainDir, bigConv, ".system_generated", "logs")
+	if err := os.MkdirAll(bigLogs, 0o755); err != nil {
+		t.Fatalf("mkdir big logs: %v", err)
+	}
+	bigPath := filepath.Join(bigLogs, "transcript.jsonl")
+	f, err := os.OpenFile(bigPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatalf("open big transcript: %v", err)
+	}
+	bigChunk := make([]byte, 14*1024)
+	for i := range bigChunk {
+		bigChunk[i] = 'a'
+	}
+	const totalSteps = 450
+	for i := 0; i < totalSteps; i++ {
+		line, _ := json.Marshal(TranscriptEntry{
+			StepIndex: i,
+			Source:    "MODEL",
+			Type:      "PLANNER_RESPONSE",
+			Status:    "DONE",
+			CreatedAt: "2026-12-08T19:00:00Z",
+			Content:   string(bigChunk),
+		})
+		_, _ = f.Write(append(line, '\n'))
+	}
+	_ = f.Close()
+
+	w, err := NewWatcher(brainDir, nil)
+	if err != nil {
+		t.Fatalf("NewWatcher: %v", err)
+	}
+
+	convs, err := w.ListConversations(50)
+	if err != nil {
+		t.Fatalf("ListConversations: %v", err)
+	}
+	if len(convs) != 1 || convs[0].ID != bigConv {
+		t.Fatalf("expected only bigConv (0-step emptyConv skipped), got %+v", convs)
+	}
+
+	// Initial load (afterStep = -1) must enforce tail safety cap (<= 400 entries and <= 4 MiB).
+	initial, err := w.ReadTranscript(bigConv, -1)
+	if err != nil {
+		t.Fatalf("ReadTranscript(-1): %v", err)
+	}
+	if len(initial) == 0 || len(initial) > maxInitialTranscriptEntries {
+		t.Fatalf("expected 1..%d entries on initial load, got %d", maxInitialTranscriptEntries, len(initial))
+	}
+	if initial[len(initial)-1].StepIndex != totalSteps-1 {
+		t.Fatalf("expected newest step %d at tail, got %d", totalSteps-1, initial[len(initial)-1].StepIndex)
+	}
+	if initial[0].StepIndex == 0 {
+		t.Fatalf("expected oldest steps to be trimmed by 4 MiB / 400-entry tail cap, but got step 0")
+	}
+	rawMarshaled, err := json.Marshal(initial)
+	if err != nil {
+		t.Fatalf("json.Marshal initial: %v", err)
+	}
+	if len(rawMarshaled) > maxInitialTranscriptBytes {
+		t.Fatalf("initial marshaled payload %d bytes exceeds %d cap", len(rawMarshaled), maxInitialTranscriptBytes)
+	}
+
+	// Incremental load (afterStep >= 0) returns all steps after afterStep without applying initial cap.
+	inc, err := w.ReadTranscript(bigConv, 20)
+	if err != nil {
+		t.Fatalf("ReadTranscript(20): %v", err)
+	}
+	if len(inc) != totalSteps-21 {
+		t.Fatalf("expected %d incremental entries after step 20, got %d", totalSteps-21, len(inc))
+	}
+}

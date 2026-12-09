@@ -72,8 +72,12 @@ class SessionController(
     }
 
     fun setAutoLockMinutes(minutes: Int) {
-        require(minutes >= 0) { "Otomatik kilit süresi negatif olamaz" }
+        require(minutes == AUTO_LOCK_OFF || minutes >= 0) { "Otomatik kilit süresi geçersiz: $minutes" }
         _autoLockMinutes.value = minutes
+        if (minutes == AUTO_LOCK_OFF) {
+            autoLockJob?.cancel()
+            autoLockJob = null
+        }
     }
 
     fun setForegroundServiceEnabled(enabled: Boolean) {
@@ -100,7 +104,7 @@ class SessionController(
     fun unlockUi(): Boolean {
         val session = wsClient.currentSession ?: _activeSession.value ?: return false
         if (session.isExpired()) {
-            scope.launch { disconnectAndLock() }
+            scope.launch { disconnectAndLock(revokeCookie = false) }
             return false
         }
         autoLockJob?.cancel()
@@ -119,17 +123,19 @@ class SessionController(
             }
         }
         if (shouldDisconnect) {
-            disconnectAndLock()
+            disconnectAndLock(revokeCookie = false)
         }
     }
 
-    suspend fun disconnectAndLock() {
+    suspend fun disconnectAndLock(revokeCookie: Boolean = true) {
         sessionMutex.withLock {
             autoLockJob?.cancel()
             val sess = wsClient.currentSession ?: _activeSession.value
             wsClient.disconnect()
             if (sess != null) {
-                pairingClient.logout(sess)
+                pairingClient.logout(sess, revokeCookie = revokeCookie)
+            } else if (revokeCookie) {
+                pairingClient.clearSavedSessionCookie()
             }
             _activeSession.value = null
             serviceController.stop()
@@ -153,6 +159,10 @@ class SessionController(
         if (_activeSession.value == null) return
         val minutes = _autoLockMinutes.value
         autoLockJob?.cancel()
+        if (minutes == AUTO_LOCK_OFF) {
+            autoLockJob = null
+            return
+        }
         autoLockJob = scope.launch {
             if (minutes > 0) {
                 delay(minutes * 60_000L)
@@ -167,6 +177,7 @@ class SessionController(
     }
 
     companion object {
-        const val DEFAULT_AUTO_LOCK_MINUTES = 15
+        const val AUTO_LOCK_OFF = -1
+        const val DEFAULT_AUTO_LOCK_MINUTES = AUTO_LOCK_OFF
     }
 }

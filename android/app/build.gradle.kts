@@ -29,8 +29,8 @@ android {
         applicationId = "app.agyremote.android"
         minSdk = 34
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
 
         manifestPlaceholders["agyRemoteHost"] = agyRemoteHost
         resValue("string", "default_remote_host", agyRemoteHost)

@@ -3,6 +3,7 @@ package acp
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -64,6 +65,57 @@ func (r *eventRingBuffer) Append(ev SessionEvent) SessionEvent {
 	out := stored
 	out.Payload = bytes.Clone(stored.Payload)
 	return out
+}
+
+func (r *eventRingBuffer) Len() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.count
+}
+
+// AppendOrCoalesceText coalesces ev into the tail ring entry when the tail entry
+// has the exact same text-like Kind (user_message, text_delta, or thought_delta)
+// and does not carry structured plan entries. Otherwise it appends normally.
+func (r *eventRingBuffer) AppendOrCoalesceText(ev SessionEvent, deltaText string) SessionEvent {
+	if ev.Kind != EventUserMessage && ev.Kind != EventTextDelta && ev.Kind != EventThoughtDelta {
+		return r.Append(ev)
+	}
+
+	r.mu.Lock()
+	if r.count > 0 {
+		tailIdx := (r.head + r.count - 1) % r.capacity
+		tail := &r.buf[tailIdx]
+		if tail.Kind == ev.Kind {
+			var cur struct {
+				Text  string          `json:"text"`
+				Delta string          `json:"delta"`
+				Plan  json.RawMessage `json:"plan,omitempty"`
+			}
+			if err := json.Unmarshal(tail.Payload, &cur); err == nil && len(bytes.TrimSpace(cur.Plan)) == 0 {
+				base := cur.Text
+				if base == "" {
+					base = cur.Delta
+				}
+				combined := base + deltaText
+				if merged, mErr := json.Marshal(map[string]any{
+					"text":  combined,
+					"delta": combined,
+				}); mErr == nil {
+					tail.Payload = merged
+					if !ev.Timestamp.IsZero() {
+						tail.Timestamp = ev.Timestamp
+					}
+					out := *tail
+					out.Payload = bytes.Clone(tail.Payload)
+					r.mu.Unlock()
+					return out
+				}
+			}
+		}
+	}
+	r.mu.Unlock()
+
+	return r.Append(ev)
 }
 
 func (r *eventRingBuffer) Replay(afterEventID uint64) []SessionEvent {
@@ -183,6 +235,7 @@ type transcriptEntry struct {
 type transcriptBuffer struct {
 	mu           sync.Mutex
 	entries      []transcriptEntry
+	userBuf      strings.Builder
 	assistantBuf strings.Builder
 }
 
@@ -193,11 +246,24 @@ func (b *transcriptBuffer) RecordUser(text string) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.flushUserLocked()
 	b.flushAssistantLocked()
 	b.pushLocked(transcriptEntry{
 		Role: "User",
 		Text: truncateRunes(trimmed, maxEntryTextRunes),
 	})
+}
+
+func (b *transcriptBuffer) AppendUserDelta(delta string) {
+	if delta == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.flushAssistantLocked()
+	if b.userBuf.Len() < maxAssistantRunes*4 {
+		b.userBuf.WriteString(delta)
+	}
 }
 
 func (b *transcriptBuffer) AppendAssistantDelta(delta string) {
@@ -206,6 +272,7 @@ func (b *transcriptBuffer) AppendAssistantDelta(delta string) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.flushUserLocked()
 	if b.assistantBuf.Len() < maxAssistantRunes*4 {
 		b.assistantBuf.WriteString(delta)
 	}
@@ -214,6 +281,7 @@ func (b *transcriptBuffer) AppendAssistantDelta(delta string) {
 func (b *transcriptBuffer) FlushAssistant() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.flushUserLocked()
 	b.flushAssistantLocked()
 }
 
@@ -227,10 +295,26 @@ func (b *transcriptBuffer) RecordTool(title, kind string) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.flushUserLocked()
 	b.flushAssistantLocked()
 	b.pushLocked(transcriptEntry{
 		Role: "Tool",
 		Text: truncateRunes(label, maxEntryTextRunes),
+	})
+}
+
+func (b *transcriptBuffer) flushUserLocked() {
+	if b.userBuf.Len() == 0 {
+		return
+	}
+	text := strings.TrimSpace(b.userBuf.String())
+	b.userBuf.Reset()
+	if text == "" {
+		return
+	}
+	b.pushLocked(transcriptEntry{
+		Role: "User",
+		Text: truncateRunes(text, maxEntryTextRunes),
 	})
 }
 
@@ -263,6 +347,7 @@ func (b *transcriptBuffer) BuildCleanSummary(maxChars int) string {
 		maxChars = defaultCleanMaxChars
 	}
 	b.mu.Lock()
+	b.flushUserLocked()
 	b.flushAssistantLocked()
 	if len(b.entries) == 0 {
 		b.mu.Unlock()

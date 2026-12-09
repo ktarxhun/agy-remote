@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -261,46 +262,73 @@ fun CodeWorkspaceContent(
                         .weight(1f)
                         .fillMaxWidth(),
                 ) {
-                    if (uiState.timelineItems.isEmpty()) {
-                        WorkspaceEmptyState(
-                            hasActiveThread = uiState.activeThread != null,
-                            projectChip = buildProjectBranchLabel(uiState),
-                            onNewSession = {
-                                if (onOpenNewSessionSheet != null) {
-                                    onOpenNewSessionSheet()
-                                } else {
-                                    val defaultPath = uiState.activeProject?.path
-                                        ?: uiState.projects.firstOrNull()?.path
-                                        ?: ""
-                                    if (defaultPath.isNotBlank() || uiState.projects.isEmpty()) {
-                                        onCreateSession(defaultPath)
-                                    } else {
-                                        scope.launch { drawerState.open() }
-                                    }
+                    when {
+                        uiState.isLoadingSession && uiState.timelineItems.isEmpty() -> {
+                            Box(
+                                modifier = Modifier.fillMaxSize(),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    CircularProgressIndicator(color = colors.accent)
+                                    Text(
+                                        text = "Sohbet geçmişi yükleniyor...",
+                                        style = AgyTypography.bodyMedium,
+                                        color = colors.textSecondary,
+                                    )
                                 }
-                            },
-                            onOpenSessions = { scope.launch { drawerState.open() } },
-                        )
-                    } else {
-                        LazyColumn(
-                            state = listState,
-                            modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(
-                                start = 14.dp,
-                                end = 14.dp,
-                                top = 12.dp,
-                                bottom = 14.dp,
-                            ),
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            items(
-                                items = uiState.timelineItems,
-                                key = { it.id },
-                            ) { item ->
-                                TimelineItemView(
-                                    item = item,
-                                    onViewFullDiff = onViewFullDiff,
-                                )
+                            }
+                        }
+
+                        uiState.timelineItems.isEmpty() -> {
+                            WorkspaceEmptyState(
+                                hasActiveThread = uiState.activeThread != null,
+                                errorMessage = uiState.errorMessage,
+                                projectChip = buildProjectBranchLabel(uiState),
+                                onRetryLoad = uiState.activeThread?.let { active ->
+                                    { onSelectSession(active.threadId) }
+                                },
+                                onNewSession = {
+                                    if (onOpenNewSessionSheet != null) {
+                                        onOpenNewSessionSheet()
+                                    } else {
+                                        val defaultPath = uiState.activeProject?.path
+                                            ?: uiState.projects.firstOrNull()?.path
+                                            ?: ""
+                                        if (defaultPath.isNotBlank() || uiState.projects.isEmpty()) {
+                                            onCreateSession(defaultPath)
+                                        } else {
+                                            scope.launch { drawerState.open() }
+                                        }
+                                    }
+                                },
+                                onOpenSessions = { scope.launch { drawerState.open() } },
+                            )
+                        }
+
+                        else -> {
+                            LazyColumn(
+                                state = listState,
+                                modifier = Modifier.fillMaxSize(),
+                                contentPadding = PaddingValues(
+                                    start = 14.dp,
+                                    end = 14.dp,
+                                    top = 12.dp,
+                                    bottom = 14.dp,
+                                ),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                items(
+                                    items = uiState.timelineItems,
+                                    key = { it.id },
+                                ) { item ->
+                                    TimelineItemView(
+                                        item = item,
+                                        onViewFullDiff = onViewFullDiff,
+                                    )
+                                }
                             }
                         }
                     }
@@ -562,11 +590,14 @@ private fun WorkspaceErrorBanner(
 @Composable
 private fun WorkspaceEmptyState(
     hasActiveThread: Boolean,
+    errorMessage: String? = null,
     projectChip: String,
+    onRetryLoad: (() -> Unit)? = null,
     onNewSession: () -> Unit,
     onOpenSessions: () -> Unit,
 ) {
     val colors = AgyTheme.colors
+    val isLoadError = hasActiveThread && !errorMessage.isNullOrBlank()
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -588,19 +619,25 @@ private fun WorkspaceEmptyState(
                     modifier = Modifier
                         .size(48.dp)
                         .clip(RoundedCornerShape(14.dp))
-                        .background(colors.accent.copy(alpha = 0.14f)),
+                        .background(
+                            if (isLoadError) colors.error.copy(alpha = 0.14f) else colors.accent.copy(alpha = 0.14f)
+                        ),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.Terminal,
+                        imageVector = if (isLoadError) Icons.Rounded.ErrorOutline else Icons.Rounded.Terminal,
                         contentDescription = null,
-                        tint = colors.accent,
+                        tint = if (isLoadError) colors.error else colors.accent,
                         modifier = Modifier.size(24.dp),
                     )
                 }
 
                 Text(
-                    text = if (hasActiveThread) "Oturum Hazır" else "Oturum Seçin veya Başlatın",
+                    text = when {
+                        isLoadError -> "Sohbet Geçmişi Açılamadı"
+                        hasActiveThread -> "Oturum Hazır"
+                        else -> "Oturum Seçin veya Başlatın"
+                    },
                     style = AgyTypography.title,
                     color = colors.textPrimary,
                     textAlign = TextAlign.Center,
@@ -622,17 +659,50 @@ private fun WorkspaceEmptyState(
                 }
 
                 Text(
-                    text = if (hasActiveThread) {
-                        "Aşağıdaki alandan görevinizi yazın, @dosya ile bağlam ekleyin veya / ile komut seçin."
-                    } else {
-                        "Antigravity ile uzaktan kodlamak için yeni bir oturum başlatın ya da sol menüden mevcut bir oturumu seçin."
+                    text = when {
+                        isLoadError -> errorMessage.orEmpty()
+                        hasActiveThread -> "Aşağıdaki alandan görevinizi yazın, @dosya ile bağlam ekleyin veya / ile komut seçin."
+                        else -> "Antigravity ile uzaktan kodlamak için yeni bir oturum başlatın ya da sol menüden mevcut bir oturumu seçin."
                     },
                     style = AgyTypography.bodyMedium,
                     color = colors.textSecondary,
                     textAlign = TextAlign.Center,
                 )
 
-                if (!hasActiveThread) {
+                if (isLoadError && onRetryLoad != null) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = onOpenSessions,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, colors.border),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.FolderOpen,
+                                contentDescription = null,
+                                tint = colors.textPrimary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Oturumlar", style = AgyTypography.label, color = colors.textPrimary)
+                        }
+                        Button(
+                            onClick = onRetryLoad,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.accent,
+                                contentColor = colors.onAccent,
+                            ),
+                        ) {
+                            Text("Tekrar Dene", style = AgyTypography.label)
+                        }
+                    }
+                } else if (!hasActiveThread) {
                     Spacer(modifier = Modifier.height(4.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),

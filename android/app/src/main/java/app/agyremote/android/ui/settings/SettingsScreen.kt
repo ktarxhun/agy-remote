@@ -47,6 +47,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import app.agyremote.android.service.SessionController
 import app.agyremote.android.service.UserPreferencesState
 import app.agyremote.android.ui.theme.AgyTheme
 import app.agyremote.android.ui.theme.AgyTypography
@@ -129,6 +130,7 @@ fun SettingsScreen(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         val timeouts = listOf(
+                            SessionController.AUTO_LOCK_OFF to "Kapalı",
                             0 to "Hemen",
                             1 to "1 dk",
                             5 to "5 dk",
@@ -155,6 +157,11 @@ fun SettingsScreen(
                             )
                         }
                     }
+                    Text(
+                        text = "Kapalı seçiliyse oturum çerezi ile her girişte Passkey sorulmaz.",
+                        style = AgyTypography.caption,
+                        color = colors.textMuted,
+                    )
 
                     HorizontalDivider(color = colors.border, thickness = 1.dp)
 

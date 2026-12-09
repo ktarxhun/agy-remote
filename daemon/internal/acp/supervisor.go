@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -23,9 +24,11 @@ import (
 )
 
 const (
-	workerInitTimeout  = 15 * time.Second
-	workerCloseTimeout = 3 * time.Second
-	maxInlineTextBytes = 256 * 1024
+	workerInitTimeout            = 15 * time.Second
+	workerCloseTimeout           = 3 * time.Second
+	maxInlineTextBytes           = 256 * 1024
+	maxDiscoveredSessions        = 50
+	maxHistoricalToolOutputBytes = 4096
 )
 
 type pendingPermission struct {
@@ -77,7 +80,9 @@ type threadState struct {
 	mode                  string
 	updatedAt             time.Time
 	worker                *worker
+	loadingWorker         *worker
 	replayingHistory      bool
+	capturingHistory      bool
 	configOptions         []ConfigOption
 	activePrompts         int
 	hadSideEffectTools    bool
@@ -349,10 +354,10 @@ func (s *Supervisor) ListSessions(ctx context.Context) ([]SessionSummary, error)
 		}
 	}
 
-	// Best-effort remote session discovery via an existing worker, or a short-lived
-	// discovery worker on cold boot when no threads are active yet.
+	// Best-effort remote session discovery via an existing live worker that supports
+	// session/list, or a short-lived discovery worker whenever none is available.
 	var tempDiscovery *worker
-	if listWorker == nil && len(threads) == 0 && s.factory != nil {
+	if listWorker == nil && s.factory != nil {
 		if dw, dErr := s.spawnDiscoveryWorker(ctx); dErr == nil {
 			tempDiscovery = dw
 			if dw.Capabilities().SupportsList() {
@@ -366,6 +371,7 @@ func (s *Supervisor) ListSessions(ctx context.Context) ([]SessionSummary, error)
 
 	if listWorker != nil {
 		if remote, err := listWorker.SessionList(ctx, ""); err == nil {
+			discovered := make([]SessionSummary, 0, len(remote.Sessions))
 			for _, rs := range remote.Sessions {
 				if rs.SessionID == "" {
 					continue
@@ -373,13 +379,13 @@ func (s *Supervisor) ListSessions(ctx context.Context) ([]SessionSummary, error)
 				if _, exists := seenConv[rs.SessionID]; exists {
 					continue
 				}
-				cwd := rs.CWD
-				if s.ws != nil {
-					validated, vErr := s.ws.ValidatePath(cwd)
-					if vErr != nil {
-						continue
-					}
-					cwd = validated
+				validated, vErr := s.validateProjectPath(rs.CWD)
+				if vErr != nil {
+					continue
+				}
+				info, statErr := os.Stat(validated)
+				if statErr != nil || !info.IsDir() {
+					continue
 				}
 				updatedAt := time.Now().UTC()
 				if parsed, pErr := time.Parse(time.RFC3339Nano, rs.UpdatedAt); pErr == nil {
@@ -387,10 +393,10 @@ func (s *Supervisor) ListSessions(ctx context.Context) ([]SessionSummary, error)
 				} else if parsed, pErr := time.Parse(time.RFC3339, rs.UpdatedAt); pErr == nil {
 					updatedAt = parsed.UTC()
 				}
-				results = append(results, SessionSummary{
+				discovered = append(discovered, SessionSummary{
 					ThreadID:       rs.SessionID,
 					ConversationID: rs.SessionID,
-					ProjectPath:    cwd,
+					ProjectPath:    validated,
 					Title:          rs.Title,
 					Status:         StatusIdle,
 					BoundAccount:   activeAcct,
@@ -398,6 +404,16 @@ func (s *Supervisor) ListSessions(ctx context.Context) ([]SessionSummary, error)
 				})
 				seenConv[rs.SessionID] = struct{}{}
 			}
+			sort.Slice(discovered, func(i, j int) bool {
+				if discovered[i].UpdatedAt.Equal(discovered[j].UpdatedAt) {
+					return discovered[i].ThreadID < discovered[j].ThreadID
+				}
+				return discovered[i].UpdatedAt.After(discovered[j].UpdatedAt)
+			})
+			if len(discovered) > maxDiscoveredSessions {
+				discovered = discovered[:maxDiscoveredSessions]
+			}
+			results = append(results, discovered...)
 		}
 	}
 
@@ -481,7 +497,8 @@ func (s *Supervisor) ResumeSession(ctx context.Context, conversationID, projectP
 				return finish(sum, nil)
 			}
 
-			// Existing thread has a dead/nil worker: reload in place, preserving ring buffer & transcript.
+			// Existing thread has a dead/nil worker: reload in place. If the ring is still
+			// empty, capture historical updates; otherwise suppress duplicate replay.
 			oldWorker := existing.worker
 			targetConvID := existing.conversationID
 			if targetConvID == "" {
@@ -491,8 +508,11 @@ func (s *Supervisor) ResumeSession(ctx context.Context, conversationID, projectP
 			if targetPath == "" {
 				targetPath = resolvedPath
 			}
+			captureHistory := existing.ring.Len() == 0
 			existing.worker = nil
-			existing.replayingHistory = true
+			existing.loadingWorker = nil
+			existing.capturingHistory = captureHistory
+			existing.replayingHistory = !captureHistory
 			existing.mu.Unlock()
 
 			if oldWorker != nil {
@@ -503,16 +523,26 @@ func (s *Supervisor) ResumeSession(ctx context.Context, conversationID, projectP
 			if err != nil {
 				existing.mu.Lock()
 				existing.replayingHistory = false
+				existing.capturingHistory = false
+				existing.loadingWorker = nil
 				existing.mu.Unlock()
 				existing.opMu.Unlock()
 				return finish(SessionSummary{}, err)
 			}
+
+			existing.mu.Lock()
+			if captureHistory {
+				existing.loadingWorker = w
+			}
+			existing.mu.Unlock()
 
 			loadRes, err := s.loadOrResumeOnWorker(ctx, w, targetConvID, targetPath)
 			if err != nil {
 				_ = w.Close()
 				existing.mu.Lock()
 				existing.replayingHistory = false
+				existing.capturingHistory = false
+				existing.loadingWorker = nil
 				existing.mu.Unlock()
 				existing.opMu.Unlock()
 				return finish(SessionSummary{}, fmt.Errorf("acp: resume session %s: %w", convID, err))
@@ -522,6 +552,8 @@ func (s *Supervisor) ResumeSession(ctx context.Context, conversationID, projectP
 			existing.mu.Lock()
 			if existing.status == StatusClosed || s.isClosed() {
 				existing.replayingHistory = false
+				existing.capturingHistory = false
+				existing.loadingWorker = nil
 				existing.mu.Unlock()
 				existing.opMu.Unlock()
 				_ = w.Close()
@@ -529,6 +561,8 @@ func (s *Supervisor) ResumeSession(ctx context.Context, conversationID, projectP
 			}
 			existing.worker = w
 			existing.replayingHistory = false
+			existing.capturingHistory = false
+			existing.loadingWorker = nil
 			if loadRes.SessionID != "" {
 				existing.conversationID = loadRes.SessionID
 			}
@@ -545,8 +579,18 @@ func (s *Supervisor) ResumeSession(ctx context.Context, conversationID, projectP
 			existing.mu.Unlock()
 			existing.opMu.Unlock()
 
+			if captureHistory {
+				existing.transcript.FlushAssistant()
+				if existing.ring.Len() > 0 {
+					s.recordJSON(existing, true, EventTurnDone, map[string]any{
+						"stop_reason": "history_replay",
+						"historical":  true,
+					})
+				}
+			}
+
 			if len(loadRes.ConfigOptions) > 0 {
-				s.emitJSON(existing, EventConfigOptions, map[string]any{"config_options": loadRes.ConfigOptions})
+				s.recordJSON(existing, captureHistory, EventConfigOptions, map[string]any{"config_options": loadRes.ConfigOptions})
 			}
 			return finish(sum, nil)
 		}
@@ -556,22 +600,34 @@ func (s *Supervisor) ResumeSession(ctx context.Context, conversationID, projectP
 
 	account := s.resolveActiveAccount(ctx)
 	t := s.newThreadState(convID, convID, resolvedPath, account, "", "", "")
-	t.replayingHistory = true
 
 	w, err := s.spawnAndInitWorker(ctx, t)
 	if err != nil {
 		return finish(SessionSummary{}, err)
 	}
 
+	t.mu.Lock()
+	t.capturingHistory = true
+	t.replayingHistory = false
+	t.loadingWorker = w
+	t.mu.Unlock()
+
 	loadRes, err := s.loadOrResumeOnWorker(ctx, w, convID, resolvedPath)
 	if err != nil {
+		t.mu.Lock()
+		t.capturingHistory = false
+		t.replayingHistory = false
+		t.loadingWorker = nil
+		t.mu.Unlock()
 		_ = w.Close()
 		return finish(SessionSummary{}, fmt.Errorf("acp: resume session %s: %w", convID, err))
 	}
 
 	t.mu.Lock()
 	t.worker = w
+	t.capturingHistory = false
 	t.replayingHistory = false
+	t.loadingWorker = nil
 	if loadRes.SessionID != "" {
 		t.conversationID = loadRes.SessionID
 	}
@@ -581,6 +637,14 @@ func (s *Supervisor) ResumeSession(ctx context.Context, conversationID, projectP
 	}
 	summary := t.summaryLocked()
 	t.mu.Unlock()
+
+	t.transcript.FlushAssistant()
+	if t.ring.Len() > 0 {
+		s.recordJSON(t, true, EventTurnDone, map[string]any{
+			"stop_reason": "history_replay",
+			"historical":  true,
+		})
+	}
 
 	s.mu.Lock()
 	if s.closed.Load() {
@@ -592,7 +656,7 @@ func (s *Supervisor) ResumeSession(ctx context.Context, conversationID, projectP
 	s.mu.Unlock()
 
 	if len(loadRes.ConfigOptions) > 0 {
-		s.emitJSON(t, EventConfigOptions, map[string]any{"config_options": loadRes.ConfigOptions})
+		s.recordJSON(t, true, EventConfigOptions, map[string]any{"config_options": loadRes.ConfigOptions})
 	}
 
 	return finish(summary, nil)
@@ -1851,29 +1915,51 @@ func (s *Supervisor) handleWorkerExit(t *threadState, exited *worker) {
 
 func (s *Supervisor) loadOrResumeOnWorker(ctx context.Context, w *worker, convID, projectPath string) (SessionLoadResult, error) {
 	caps := w.Capabilities()
-	loadRes, err := w.SessionLoad(ctx, convID, projectPath)
-	if err == nil {
-		return loadRes, nil
-	}
-	if caps.SupportsResume() {
-		if resRes, resErr := w.SessionResume(ctx, convID, projectPath); resErr == nil {
-			return resRes, nil
+	var loadErr error
+	if caps.SupportsLoad() {
+		var loadRes SessionLoadResult
+		loadRes, loadErr = w.SessionLoad(ctx, convID, projectPath)
+		if loadErr == nil {
+			return loadRes, nil
 		}
 	}
-	return SessionLoadResult{}, err
+	if caps.SupportsResume() {
+		resRes, resErr := w.SessionResume(ctx, convID, projectPath)
+		if resErr == nil {
+			return resRes, nil
+		}
+		if loadErr != nil {
+			return SessionLoadResult{}, fmt.Errorf("session/load (%v) and session/resume (%w) failed", loadErr, resErr)
+		}
+		return SessionLoadResult{}, fmt.Errorf("session/resume failed: %w", resErr)
+	}
+	if loadErr != nil {
+		return SessionLoadResult{}, loadErr
+	}
+	return SessionLoadResult{}, errors.New("acp: agent supports neither session/load nor session/resume")
+}
+
+func (t *threadState) acceptsNotificationLocked(w *worker) (capturing bool, ok bool) {
+	if t.status == StatusClosed || t.replayingHistory {
+		return false, false
+	}
+	if t.capturingHistory {
+		return true, t.loadingWorker == w
+	}
+	return false, t.worker == w
 }
 
 func (s *Supervisor) handleWorkerNotification(t *threadState, w *worker, method string, params json.RawMessage) {
 	if method != "session/update" {
 		return
 	}
-	// Ignore notifications from closed threads, historical session/load replay, or replaced/unattached workers.
+	// Ignore notifications from closed threads, suppressed reloads, or unattached workers.
 	t.mu.Lock()
-	if t.status == StatusClosed || t.replayingHistory || t.worker != w {
-		t.mu.Unlock()
+	capturing, ok := t.acceptsNotificationLocked(w)
+	t.mu.Unlock()
+	if !ok {
 		return
 	}
-	t.mu.Unlock()
 
 	var updParams SessionUpdateParams
 	if err := json.Unmarshal(params, &updParams); err != nil {
@@ -1889,9 +1975,18 @@ func (s *Supervisor) handleWorkerNotification(t *threadState, w *worker, method 
 		Text              string          `json:"text"`
 		Delta             string          `json:"delta"`
 		Title             string          `json:"title"`
+		Name              string          `json:"name"`
 		Kind              string          `json:"kind"`
+		ToolCallID        string          `json:"toolCallId"`
+		ToolCallIDSnake   string          `json:"tool_call_id"`
+		Status            string          `json:"status"`
 		CurrentModeID     string          `json:"currentModeId"`
 		Content           json.RawMessage `json:"content"`
+		RawInput          json.RawMessage `json:"rawInput"`
+		Input             json.RawMessage `json:"input"`
+		Args              json.RawMessage `json:"args"`
+		RawOutput         json.RawMessage `json:"rawOutput"`
+		Output            json.RawMessage `json:"output"`
 		ConfigOptions     []ConfigOption  `json:"configOptions"`
 		AvailableCommands json.RawMessage `json:"availableCommands"`
 		Entries           json.RawMessage `json:"entries"`
@@ -1906,70 +2001,129 @@ func (s *Supervisor) handleWorkerNotification(t *threadState, w *worker, method 
 	}
 
 	switch disc {
+	case "user_message_chunk", EventUserMessage:
+		txt := extractUpdateText(envelope.Content, envelope.Text, envelope.Delta)
+		if txt == "" {
+			return
+		}
+		if capturing {
+			t.transcript.AppendUserDelta(txt)
+		} else {
+			t.transcript.RecordUser(txt)
+		}
+		s.recordTextEvent(t, capturing, EventUserMessage, txt)
+
 	case "agent_message_chunk", EventTextDelta:
 		txt := extractUpdateText(envelope.Content, envelope.Text, envelope.Delta)
 		t.transcript.AppendAssistantDelta(txt)
-		s.emitJSON(t, EventTextDelta, map[string]any{"delta": txt, "text": txt})
+		s.recordTextEvent(t, capturing, EventTextDelta, txt)
 
 	case "agent_thought_chunk", EventThoughtDelta:
 		txt := extractUpdateText(envelope.Content, envelope.Text, envelope.Delta)
-		s.emitJSON(t, EventThoughtDelta, map[string]any{"delta": txt, "text": txt})
+		s.recordTextEvent(t, capturing, EventThoughtDelta, txt)
 
 	case "tool_call":
 		t.mu.Lock()
-		if t.status == StatusClosed || t.replayingHistory || t.worker != w {
+		capturing, ok = t.acceptsNotificationLocked(w)
+		if !ok {
 			t.mu.Unlock()
 			return
 		}
-		t.hadSideEffectTools = true
+		if !capturing {
+			t.hadSideEffectTools = true
+		}
 		t.updatedAt = time.Now().UTC()
 		t.mu.Unlock()
-		t.transcript.RecordTool(envelope.Title, envelope.Kind)
-		s.emitRaw(t, EventToolCall, updParams.Update)
-		s.emitInlineDiffsFromContent(t, envelope.Content)
+
+		title := strings.TrimSpace(envelope.Title)
+		if title == "" {
+			title = strings.TrimSpace(envelope.Name)
+		}
+		t.transcript.RecordTool(title, envelope.Kind)
+
+		toolCallID := strings.TrimSpace(envelope.ToolCallID)
+		if toolCallID == "" {
+			toolCallID = strings.TrimSpace(envelope.ToolCallIDSnake)
+		}
+		normalizedPayload := normalizeToolCallPayload(updParams.Update, title, toolCallID, envelope.RawInput, envelope.Input, envelope.Args)
+		s.recordRaw(t, capturing, EventToolCall, normalizedPayload)
+		s.emitInlineDiffsFromContent(t, capturing, envelope.Content)
+
+		if capturing && (isTerminalToolStatus(envelope.Status) || hasNonEmptyJSONValue(envelope.RawOutput) || hasNonEmptyJSONValue(envelope.Output) || hasNonEmptyJSONValue(envelope.Content)) {
+			status := strings.TrimSpace(envelope.Status)
+			if status == "" {
+				status = "completed"
+			}
+			cappedOut := extractAndCapToolOutput(envelope.RawOutput, envelope.Output, envelope.Content, maxHistoricalToolOutputBytes)
+			resPayload := map[string]any{
+				"status": status,
+				"output": cappedOut,
+			}
+			if toolCallID != "" {
+				resPayload["tool_call_id"] = toolCallID
+				resPayload["toolCallId"] = toolCallID
+			}
+			if cappedOut != "" {
+				resPayload["rawOutput"] = cappedOut
+			}
+			s.recordJSON(t, true, EventToolResult, resPayload)
+		}
 
 	case "tool_call_update", EventToolResult:
 		t.mu.Lock()
-		if t.status == StatusClosed || t.replayingHistory || t.worker != w {
+		capturing, ok = t.acceptsNotificationLocked(w)
+		if !ok {
 			t.mu.Unlock()
 			return
 		}
-		t.hadSideEffectTools = true
+		if !capturing {
+			t.hadSideEffectTools = true
+		}
 		t.updatedAt = time.Now().UTC()
 		t.mu.Unlock()
-		s.emitRaw(t, EventToolResult, updParams.Update)
-		s.emitInlineDiffsFromContent(t, envelope.Content)
+
+		payload := updParams.Update
+		if capturing {
+			payload = capHistoricalToolResultPayload(updParams.Update, maxHistoricalToolOutputBytes)
+		}
+		s.recordRaw(t, capturing, EventToolResult, payload)
+		s.emitInlineDiffsFromContent(t, capturing, envelope.Content)
 
 	case "diff", EventDiffInline:
 		t.mu.Lock()
-		if t.status == StatusClosed || t.replayingHistory || t.worker != w {
+		capturing, ok = t.acceptsNotificationLocked(w)
+		if !ok {
 			t.mu.Unlock()
 			return
 		}
-		t.hadSideEffectTools = true
+		if !capturing {
+			t.hadSideEffectTools = true
+		}
 		t.updatedAt = time.Now().UTC()
 		t.mu.Unlock()
-		s.emitRaw(t, EventDiffInline, updParams.Update)
+		s.recordRaw(t, capturing, EventDiffInline, updParams.Update)
 
 	case "available_commands_update", EventSlashCommands:
-		s.emitRaw(t, EventSlashCommands, updParams.Update)
+		s.recordRaw(t, capturing, EventSlashCommands, updParams.Update)
 
 	case "session_info_update", EventTitleUpdated:
 		if trimmed := strings.TrimSpace(envelope.Title); trimmed != "" {
 			t.mu.Lock()
-			if t.status == StatusClosed || t.replayingHistory || t.worker != w {
+			capturing, ok = t.acceptsNotificationLocked(w)
+			if !ok {
 				t.mu.Unlock()
 				return
 			}
 			t.title = trimmed
 			t.updatedAt = time.Now().UTC()
 			t.mu.Unlock()
-			s.emitJSON(t, EventTitleUpdated, map[string]any{"title": trimmed})
+			s.recordJSON(t, capturing, EventTitleUpdated, map[string]any{"title": trimmed})
 		}
 
 	case "config_option_update", "current_mode_update", EventConfigOptions:
 		t.mu.Lock()
-		if t.status == StatusClosed || t.replayingHistory || t.worker != w {
+		capturing, ok = t.acceptsNotificationLocked(w)
+		if !ok {
 			t.mu.Unlock()
 			return
 		}
@@ -1981,10 +2135,10 @@ func (s *Supervisor) handleWorkerNotification(t *threadState, w *worker, method 
 		}
 		t.updatedAt = time.Now().UTC()
 		t.mu.Unlock()
-		s.emitRaw(t, EventConfigOptions, updParams.Update)
+		s.recordRaw(t, capturing, EventConfigOptions, updParams.Update)
 
 	case "plan":
-		s.emitJSON(t, EventThoughtDelta, map[string]any{
+		s.recordJSON(t, capturing, EventThoughtDelta, map[string]any{
 			"plan": envelope.Entries,
 			"text": string(envelope.Entries),
 		})
@@ -1993,7 +2147,7 @@ func (s *Supervisor) handleWorkerNotification(t *threadState, w *worker, method 
 
 func (s *Supervisor) handleWorkerRequest(t *threadState, w *worker, rpcID json.RawMessage, method string, params json.RawMessage) {
 	t.mu.Lock()
-	if t.status == StatusClosed || t.replayingHistory || t.worker != w {
+	if t.status == StatusClosed || t.replayingHistory || t.capturingHistory || t.worker != w {
 		t.mu.Unlock()
 		replyStaleWorkerRequest(w, rpcID, method)
 		return
@@ -2010,7 +2164,7 @@ func (s *Supervisor) handleWorkerRequest(t *threadState, w *worker, rpcID json.R
 		reqID := fmt.Sprintf("perm-%d", s.reqSeq.Add(1))
 
 		t.mu.Lock()
-		if t.status == StatusClosed || t.replayingHistory || t.worker != w {
+		if t.status == StatusClosed || t.replayingHistory || t.capturingHistory || t.worker != w {
 			t.mu.Unlock()
 			replyStaleWorkerRequest(w, rpcID, method)
 			return
@@ -2038,7 +2192,7 @@ func (s *Supervisor) handleWorkerRequest(t *threadState, w *worker, rpcID json.R
 		reqID := fmt.Sprintf("q-%d", s.reqSeq.Add(1))
 
 		t.mu.Lock()
-		if t.status == StatusClosed || t.replayingHistory || t.worker != w {
+		if t.status == StatusClosed || t.replayingHistory || t.capturingHistory || t.worker != w {
 			t.mu.Unlock()
 			replyStaleWorkerRequest(w, rpcID, method)
 			return
@@ -2089,7 +2243,7 @@ func replyStaleWorkerRequest(w *worker, rpcID json.RawMessage, method string) {
 	}
 }
 
-func (s *Supervisor) emitInlineDiffsFromContent(t *threadState, raw json.RawMessage) {
+func (s *Supervisor) emitInlineDiffsFromContent(t *threadState, capturing bool, raw json.RawMessage) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '[' {
 		return
@@ -2103,7 +2257,7 @@ func (s *Supervisor) emitInlineDiffsFromContent(t *threadState, raw json.RawMess
 			Type string `json:"type"`
 		}
 		if err := json.Unmarshal(item, &hdr); err == nil && hdr.Type == "diff" {
-			s.emitRaw(t, EventDiffInline, item)
+			s.recordRaw(t, capturing, EventDiffInline, item)
 		}
 	}
 }
@@ -2424,19 +2578,190 @@ func selectAuthMethod(methods []AuthMethod) string {
 }
 
 func extractUpdateText(content json.RawMessage, fallbackText, fallbackDelta string) string {
+	if txt := extractContentText(content); txt != "" {
+		return txt
+	}
+	if fallbackDelta != "" {
+		return fallbackDelta
+	}
+	return fallbackText
+}
+
+func extractContentText(content json.RawMessage) string {
 	trimmed := bytes.TrimSpace(content)
-	if len(trimmed) > 0 && trimmed[0] == '{' {
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return ""
+	}
+	switch trimmed[0] {
+	case '"':
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err == nil {
+			return s
+		}
+	case '{':
 		var blk struct {
 			Text string `json:"text"`
 		}
 		if err := json.Unmarshal(trimmed, &blk); err == nil && blk.Text != "" {
 			return blk.Text
 		}
+	case '[':
+		var blocks []struct {
+			Type    string          `json:"type"`
+			Text    string          `json:"text"`
+			Content json.RawMessage `json:"content"`
+		}
+		if err := json.Unmarshal(trimmed, &blocks); err == nil {
+			var sb strings.Builder
+			for _, b := range blocks {
+				if strings.EqualFold(b.Type, "diff") {
+					continue
+				}
+				if b.Text != "" {
+					sb.WriteString(b.Text)
+				} else if len(b.Content) > 0 {
+					sb.WriteString(extractContentText(b.Content))
+				}
+			}
+			return sb.String()
+		}
 	}
-	if fallbackDelta != "" {
-		return fallbackDelta
+	return ""
+}
+
+func isTerminalToolStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "completed", "failed", "error":
+		return true
+	default:
+		return false
 	}
-	return fallbackText
+}
+
+func hasNonEmptyJSONValue(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return false
+	}
+	switch string(trimmed) {
+	case "null", `""`, "{}", "[]":
+		return false
+	default:
+		return true
+	}
+}
+
+func normalizeToolCallPayload(raw json.RawMessage, resolvedTitle, resolvedToolCallID string, rawInput, input, args json.RawMessage) json.RawMessage {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		return raw
+	}
+	changed := false
+	if !hasNonEmptyJSONValue(obj["title"]) && resolvedTitle != "" {
+		if encoded, err := json.Marshal(resolvedTitle); err == nil {
+			obj["title"] = encoded
+			changed = true
+		}
+	}
+	if !hasNonEmptyJSONValue(obj["rawInput"]) && !hasNonEmptyJSONValue(obj["input"]) && hasNonEmptyJSONValue(args) {
+		obj["rawInput"] = args
+		changed = true
+	}
+	if !hasNonEmptyJSONValue(obj["toolCallId"]) && resolvedToolCallID != "" {
+		if encoded, err := json.Marshal(resolvedToolCallID); err == nil {
+			obj["toolCallId"] = encoded
+			changed = true
+		}
+	}
+	if !changed {
+		return raw
+	}
+	encoded, err := json.Marshal(obj)
+	if err != nil {
+		return raw
+	}
+	return encoded
+}
+
+func extractAndCapToolOutput(rawOutput, output, content json.RawMessage, maxBytes int) string {
+	var out string
+	for _, cand := range []json.RawMessage{rawOutput, output} {
+		trimmed := bytes.TrimSpace(cand)
+		if !hasNonEmptyJSONValue(trimmed) {
+			continue
+		}
+		if trimmed[0] == '"' {
+			var s string
+			if err := json.Unmarshal(trimmed, &s); err == nil {
+				out = s
+				break
+			}
+		}
+		out = string(trimmed)
+		break
+	}
+	if out == "" {
+		if txt := extractContentText(content); txt != "" {
+			out = txt
+		} else if hasNonEmptyJSONValue(content) {
+			out = string(bytes.TrimSpace(content))
+		}
+	}
+	return truncateBytesUTF8(out, maxBytes)
+}
+
+func capHistoricalToolResultPayload(raw json.RawMessage, maxBytes int) json.RawMessage {
+	if len(raw) <= maxBytes {
+		return raw
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		return raw
+	}
+	changed := false
+	for _, key := range []string{"rawOutput", "output"} {
+		if val, ok := obj[key]; ok && len(val) > maxBytes {
+			capped := extractAndCapToolOutput(val, nil, nil, maxBytes)
+			if encoded, err := json.Marshal(capped); err == nil {
+				obj[key] = encoded
+				changed = true
+			}
+		}
+	}
+	if val, ok := obj["content"]; ok && len(val) > maxBytes {
+		capped := truncateBytesUTF8(extractAndCapToolOutput(nil, nil, val, maxBytes), maxBytes)
+		if encoded, err := json.Marshal(capped); err == nil {
+			obj["content"] = encoded
+			changed = true
+		}
+	}
+	if !changed {
+		return raw
+	}
+	encoded, err := json.Marshal(obj)
+	if err != nil {
+		return raw
+	}
+	return encoded
+}
+
+func truncateBytesUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	const ellipsis = "..."
+	if maxBytes <= len(ellipsis) {
+		limit := maxBytes
+		for limit > 0 && !utf8.RuneStart(s[limit]) {
+			limit--
+		}
+		return s[:limit]
+	}
+	limit := maxBytes - len(ellipsis)
+	for limit > 0 && !utf8.RuneStart(s[limit]) {
+		limit--
+	}
+	return s[:limit] + ellipsis
 }
 
 func buildPermissionOutcome(decision string, options []PermissionOption) map[string]any {
@@ -2507,14 +2832,49 @@ func buildQuestionResponse(method string, answer json.RawMessage) any {
 }
 
 func (s *Supervisor) emitJSON(t *threadState, kind string, payload any) {
+	s.recordJSON(t, false, kind, payload)
+}
+
+func (s *Supervisor) emitRaw(t *threadState, kind string, payload json.RawMessage) {
+	s.recordRaw(t, false, kind, payload)
+}
+
+func (s *Supervisor) recordJSON(t *threadState, capturing bool, kind string, payload any) {
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return
 	}
-	s.emitRaw(t, kind, raw)
+	s.recordRaw(t, capturing, kind, raw)
 }
 
-func (s *Supervisor) emitRaw(t *threadState, kind string, payload json.RawMessage) {
+func (s *Supervisor) recordTextEvent(t *threadState, capturing bool, kind, text string) {
+	raw, err := json.Marshal(map[string]any{"delta": text, "text": text})
+	if err != nil {
+		return
+	}
+	t.mu.Lock()
+	sessionID := t.conversationID
+	threadID := t.threadID
+	t.mu.Unlock()
+
+	ev := SessionEvent{
+		SessionID: sessionID,
+		ThreadID:  threadID,
+		Timestamp: time.Now().UTC(),
+		Kind:      kind,
+		Payload:   raw,
+	}
+	if capturing {
+		t.ring.AppendOrCoalesceText(ev, text)
+		return
+	}
+	stored := t.ring.Append(ev)
+	if s.sink != nil {
+		s.sink(stored)
+	}
+}
+
+func (s *Supervisor) recordRaw(t *threadState, capturing bool, kind string, payload json.RawMessage) {
 	if len(bytes.TrimSpace(payload)) == 0 {
 		payload = json.RawMessage(`{}`)
 	}
@@ -2530,7 +2890,7 @@ func (s *Supervisor) emitRaw(t *threadState, kind string, payload json.RawMessag
 		Kind:      kind,
 		Payload:   payload,
 	})
-	if s.sink != nil {
+	if !capturing && s.sink != nil {
 		s.sink(ev)
 	}
 }

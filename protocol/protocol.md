@@ -99,18 +99,18 @@ All post-handshake traffic (`auth/finish` with `seq = 0`, and WebSocket binary f
   ```text
   []byte(sid) || uint64_be(seq)
   ```
-  Where `sid` is `handshake_id` for `auth/finish` (`seq = 0`), `ws_session_id` for WebSocket transport (`seq >= 1`), `"resume:" + old_sid` for `auth/resume` (`resume_seq >= 1`), or `"logout:" + sid` for `auth/logout` (`seq = 0`).
+  Where `sid` is `handshake_id` for `auth/finish` and `auth/cookie/finish` (`seq = 0`), `ws_session_id` for WebSocket transport (`seq >= 1`), `"resume:" + old_sid` for `auth/resume` (`resume_seq >= 1`), or `"logout:" + sid` for `auth/logout` (`seq = 0`).
 
 * **Domain-Separated Subkeys (`DeriveSubkey`):**
   Because `FrameCipher` builds AES-256-GCM nonces exclusively from `dir(4) || uint64_be(seq)(8)` (`sid` only enters `AAD`), reusing root `(k_c2s, k_s2c)` across two streams that both emit `seq = 0` or `seq >= 1` would cause catastrophic `(key, nonce)` reuse. Therefore:
-  * Initial `/api/v1/auth/finish` (`seq = 0`) and the initial `/ws?sid=<initial_sid>` (`seq >= 1`) use root `(k_c2s, k_s2c)` (non-overlapping `seq = 0` vs `seq >= 1`).
+  * Initial `/api/v1/auth/finish` or `/api/v1/auth/cookie/finish` (`seq = 0`) and the initial `/ws?sid=<initial_sid>` (`seq >= 1`) use root `(k_c2s, k_s2c)` (non-overlapping `seq = 0` vs `seq >= 1`).
   * All other streams derive 32-byte subkeys via `DeriveSubkey(rootKey, info) = HKDF-SHA256(ikm = rootKey, salt = nil, info = []byte(info), length = 32)`:
     * `/api/v1/auth/logout` (`seq = 0`): `DeriveSubkey(k_c2s, "agyremote-v1-logout:" + sid)`
     * `/api/v1/auth/resume` (`resume_seq >= 1`): `DeriveSubkey(k_c2s, "agyremote-v1-resume-c2s:" + old_sid)` and `DeriveSubkey(k_s2c, "agyremote-v1-resume-s2c:" + old_sid)`
     * Rotated `/ws?sid=<new_sid>` after resume (`seq >= 1`): `DeriveSubkey(k_c2s, "agyremote-v1-ws-c2s:" + new_sid)` and `DeriveSubkey(k_s2c, "agyremote-v1-ws-s2c:" + new_sid)`
 
 * **Sequence Counter Discipline:**
-  * `seq = 0`: Used exclusively via `EncryptWithSeq(0, plaintext)` and `DecryptWithSeq(0, frame)` for `/api/v1/auth/finish` (`sid = handshake_id`, root keys) and `/api/v1/auth/logout` (`sid = "logout:" + ws_session_id`, logout subkey).
+  * `seq = 0`: Used exclusively via `EncryptWithSeq(0, plaintext)` and `DecryptWithSeq(0, frame)` for `/api/v1/auth/finish` (`sid = handshake_id`, root keys), `/api/v1/auth/cookie/finish` (`sid = handshake_id`, root keys), and `/api/v1/auth/logout` (`sid = "logout:" + ws_session_id`, logout subkey).
   * `resume_seq >= 1`: Used exclusively via `EncryptWithSeq(resume_seq, plaintext)` and `DecryptWithSeq(resume_seq, frame)` with `sid = "resume:" + old_sid` and resume subkeys for `/api/v1/auth/resume`.
   * `seq >= 1`: Used via `Encrypt` and `Decrypt` on `/ws?sid=<ws_session_id>` (root keys for initial `sid`, `ws` subkeys for any rotated `new_sid`). Sequence numbers are strictly monotonic per direction starting at `1` (`1, 2, 3, ...`).
   * Any frame with `seq == 0` passed to `Decrypt`, any replayed `seq`, any out-of-order `seq != expectedRecvSeq`, or any AEAD failure MUST be rejected without advancing `expectedRecvSeq`.
@@ -134,14 +134,21 @@ All binary fields in HTTP JSON payloads use unpadded `base64url` (`base64.RawURL
   * Initiates 3-DH handshake and returns `{"handshake_id": "<base64url>", "s_eph": "<base64url 32-byte S_eph_pub>", "webauthn_options": <PublicKeyCredentialRequestOptions>, "handshake_tag": "<base64url 32-byte HMAC-SHA256>"}`. (`webauthn_options` is the flat dictionary for `GetPublicKeyCredentialOption`.)
 * `POST /api/v1/auth/finish`
   * Request: `{"handshake_id": "...", "frame": "<base64url>"}` where `frame` is `FrameCipher(handshake_id, k_c2s, k_s2c, DirC2S, DirS2C).EncryptWithSeq(0, assertionJSON)` wrapping the Proton Pass WebAuthn `CredentialAssertionResponse`.
-  * Response (`200 OK`): `{"frame": "<base64url>"}` where `frame` is `FrameCipher(handshake_id, k_s2c, k_c2s, DirS2C, DirC2S).EncryptWithSeq(0, sessionJSON)` wrapping `{"sid": "<base64url>", "resume_token": "<base64url>", "expires_at": "<RFC3339Nano>"}`. Session expires at a strict 12-hour hard TTL.
+  * Response (`200 OK`): `{"frame": "<base64url>"}` where `frame` is `FrameCipher(handshake_id, k_s2c, k_c2s, DirS2C, DirC2S).EncryptWithSeq(0, sessionJSON)` wrapping `{"sid": "<base64url>", "resume_token": "<base64url>", "expires_at": "<RFC3339Nano>", "session_cookie": "<base64url 32-byte>", "cookie_expires_at": "<RFC3339Nano>"}`. Session expires at a strict 12-hour hard TTL; the daemon persists `SHA-256(session_cookie)` with a 30-day sliding TTL.
+* `POST /api/v1/auth/cookie/begin`
+  * Re-authenticates a paired device using its persistent `session_cookie` (including across daemon restarts) without prompting for a passkey. Returns `401 Unauthorized` if the device is unknown, has no persisted cookie hash, or the cookie TTL has expired.
+  * Request: `{"device_id": "...", "c_eph": "<base64url 32-byte C_eph_pub>"}`.
+  * Response (`200 OK`): `{"handshake_id": "<base64url>", "s_eph": "<base64url 32-byte S_eph_pub>", "challenge": "<base64url 32-byte challenge>", "handshake_tag": "<base64url 32-byte HMAC-SHA256>"}`. Client MUST derive 3-DH keys and verify `handshake_tag` in constant time before sending `session_cookie`.
+* `POST /api/v1/auth/cookie/finish`
+  * Request: `{"handshake_id": "...", "frame": "<base64url>"}` where `frame` is `FrameCipher(handshake_id, k_c2s, k_s2c, DirC2S, DirS2C).EncryptWithSeq(0, cookieJSON)` wrapping `{"session_cookie": "<base64url 32-byte>"}`.
+  * Daemon verifies `SHA-256(session_cookie)` in constant time against the stored hash, slides `cookie_expires_at` forward by 30 days, mints a fresh `ActiveSession` (`12h` hard TTL), and returns `{"frame": "<base64url>"}` encrypted via `FrameCipher(handshake_id, k_s2c, k_c2s, DirS2C, DirC2S).EncryptWithSeq(0, sessionJSON)` wrapping `{"sid": "<base64url>", "resume_token": "<base64url>", "expires_at": "<RFC3339Nano>", "cookie_expires_at": "<RFC3339Nano>"}`.
 * `POST /api/v1/auth/resume`
   * Re-attaches an active session within the 12-hour hard TTL after Wi-Fi/5G handoff without TCP-drop sequence desync or `(key, nonce)` reuse.
   * Request: `{"old_sid": "...", "resume_seq": 1, "proof": "<base64url>"}` where `resume_seq >= 1` strictly increases per resume attempt and `proof` is `FrameCipher("resume:" + old_sid, DeriveSubkey(k_c2s, "agyremote-v1-resume-c2s:" + old_sid), DeriveSubkey(k_s2c, "agyremote-v1-resume-s2c:" + old_sid), DirC2S, DirS2C).EncryptWithSeq(resume_seq, {"resume_token": "..."})`.
   * Daemon validates `ExpiresAt`, `resume_seq`, and `resume_token`, rotates to a fresh `new_sid` with a fresh WebSocket `FrameCipher(new_sid, DeriveSubkey(k_s2c, "agyremote-v1-ws-s2c:" + new_sid), DeriveSubkey(k_c2s, "agyremote-v1-ws-c2s:" + new_sid), DirS2C, DirC2S)` (resetting WS `seq` cleanly to `1`), invalidates `old_sid`, and returns `{"frame": "<base64url>"}` encrypted via `FrameCipher("resume:" + old_sid, DeriveSubkey(k_s2c, "agyremote-v1-resume-s2c:" + old_sid), DeriveSubkey(k_c2s, "agyremote-v1-resume-c2s:" + old_sid), DirS2C, DirC2S).EncryptWithSeq(resume_seq, {"sid": new_sid, "expires_at": "<RFC3339Nano>"})`.
 * `POST /api/v1/auth/logout`
-  * Request: `{"sid": "...", "frame": "<base64url>"}` where `frame` is `FrameCipher("logout:" + sid, DeriveSubkey(k_c2s, "agyremote-v1-logout:" + sid), [32]byte{}, DirC2S, DirS2C).EncryptWithSeq(0, {"resume_token": "..."})`.
-  * Immediately revokes `sid` and wipes RAM session keys.
+  * Request: `{"sid": "...", "frame": "<base64url>"}` where `frame` is `FrameCipher("logout:" + sid, DeriveSubkey(k_c2s, "agyremote-v1-logout:" + sid), [32]byte{}, DirC2S, DirS2C).EncryptWithSeq(0, {"resume_token": "...", "revoke_cookie": false})` (`revoke_cookie` is optional, defaulting to `false`).
+  * Immediately revokes `sid` and wipes RAM session keys; when `revoke_cookie` is `true`, also clears the device's persisted `session_cookie_hash` and `session_cookie_expires_at`.
 * `GET /ws?sid=<ws_session_id>`
   * Upgrades to WebSocket carrying strictly binary E2EE frames (`seq >= 1`).
 
@@ -212,7 +219,7 @@ All server-initiated push notifications share a top-level `"type": "event"` enve
 Push `"name"` values:
 
 1. `"acp.event"`: `event` is `acp.SessionEvent` (`event_id`, `session_id`, `thread_id`, `timestamp`, `kind`, `payload`).
-   * `kind` values: `text_delta`, `thought_delta`, `tool_call`, `tool_result`, `diff_inline`, `permission_request`, `question_request`, `turn_done`, `turn_error`, `swap_notice`, `swap_retry_confirm`, `slash_commands`, `title_updated`, `config_options`.
+   * `kind` values: `user_message`, `text_delta`, `thought_delta`, `tool_call`, `tool_result`, `diff_inline`, `permission_request`, `question_request`, `turn_done`, `turn_error`, `swap_notice`, `swap_retry_confirm`, `slash_commands`, `title_updated`, `config_options`.
 2. `"desktop.update"`: `event` is `{"conv_id": "<uuid>", "entry": <TranscriptEntry>, "turn_finished": <bool>}`.
 3. `"swap.updated"`: `event` is `swap.Snapshot` (`active_email`, `pro_accounts`, `free_accounts`, `auto_swap`, `recommended_email`, `fetched_at`).
 

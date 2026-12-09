@@ -32,6 +32,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
+import app.agyremote.android.auth.CookieMissingException
+import app.agyremote.android.auth.CookieRejectedException
 import app.agyremote.android.auth.PairingClient
 import app.agyremote.android.auth.PasskeyManager
 import app.agyremote.android.crypto.KeyStoreVault
@@ -183,11 +185,16 @@ private fun AgyRemoteRoot(
 
     val prefsState by appVm.prefs.state.collectAsStateWithLifecycle()
     val uiLocked by appVm.sessionController.uiLocked.collectAsStateWithLifecycle()
+    val activeSession by appVm.sessionController.activeSession.collectAsStateWithLifecycle()
     val chatState by chatViewModel.uiState.collectAsStateWithLifecycle()
 
     var isPaired by remember { mutableStateOf(appVm.vault.isPaired()) }
     var pairedIdentity by remember { mutableStateOf(appVm.vault.loadPairedIdentity()) }
+    var hasSavedCookie by remember { mutableStateOf(appVm.pairingClient.hasSavedSessionCookie()) }
     var isUnlockBusy by remember { mutableStateOf(false) }
+    var isAutoUnlocking by remember { mutableStateOf(false) }
+    var manualLocked by remember { mutableStateOf(false) }
+    var cookieAutoAttempted by remember { mutableStateOf(false) }
     var lockError by remember { mutableStateOf<String?>(null) }
 
     var currentRoute by remember { mutableStateOf<AppRoute>(AppRoute.Workspace) }
@@ -234,9 +241,19 @@ private fun AgyRemoteRoot(
 
     // Foreground inactivity auto-lock timer
     LaunchedEffect(uiLocked, prefsState.autoLockMinutes, interactionTick) {
-        if (!uiLocked && prefsState.autoLockMinutes > 0) {
+        if (!uiLocked &&
+            prefsState.autoLockMinutes != SessionController.AUTO_LOCK_OFF &&
+            prefsState.autoLockMinutes > 0
+        ) {
             delay(prefsState.autoLockMinutes * 60_000L)
             appVm.sessionController.lockUi()
+        }
+    }
+
+    LaunchedEffect(uiLocked) {
+        hasSavedCookie = appVm.pairingClient.hasSavedSessionCookie()
+        if (!uiLocked) {
+            cookieAutoAttempted = false
         }
     }
 
@@ -253,8 +270,53 @@ private fun AgyRemoteRoot(
         }
     }
 
+    fun performCookieUnlock(isAuto: Boolean = false) {
+        if (isUnlockBusy || isAutoUnlocking) return
+        scope.launch {
+            if (isAuto) {
+                isAutoUnlocking = true
+            } else {
+                isUnlockBusy = true
+            }
+            lockError = null
+            try {
+                val previousSession = appVm.wsClient.currentSession
+                    ?: appVm.sessionController.activeSession.value
+                val res = appVm.pairingClient.loginWithCookie()
+                res.onSuccess { newSession ->
+                    appVm.sessionController.onLoginSuccess(newSession)
+                    if (previousSession != null && previousSession.sid != newSession.sid) {
+                        try {
+                            appVm.pairingClient.logout(previousSession, revokeCookie = false)
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Throwable) {
+                            // Best-effort server revocation; keys are wiped in finally.
+                        } finally {
+                            previousSession.wipe()
+                        }
+                    }
+                    manualLocked = false
+                    hasSavedCookie = appVm.pairingClient.hasSavedSessionCookie()
+                    currentRoute = AppRoute.Workspace
+                }.onFailure { err ->
+                    hasSavedCookie = appVm.pairingClient.hasSavedSessionCookie()
+                    lockError = when (err) {
+                        is CookieRejectedException, is CookieMissingException ->
+                            "Oturum süresi doldu. Passkey ile giriş yapın."
+                        else ->
+                            err.message ?: "Kayıtlı oturum ile bağlanılamadı"
+                    }
+                }
+            } finally {
+                isAutoUnlocking = false
+                isUnlockBusy = false
+            }
+        }
+    }
+
     fun performPasskeyUnlock() {
-        if (isUnlockBusy) return
+        if (isUnlockBusy || isAutoUnlocking) return
         scope.launch {
             isUnlockBusy = true
             lockError = null
@@ -266,7 +328,7 @@ private fun AgyRemoteRoot(
                     appVm.sessionController.onLoginSuccess(newSession)
                     if (previousSession != null && previousSession.sid != newSession.sid) {
                         try {
-                            appVm.pairingClient.logout(previousSession)
+                            appVm.pairingClient.logout(previousSession, revokeCookie = false)
                         } catch (ce: CancellationException) {
                             throw ce
                         } catch (_: Throwable) {
@@ -275,6 +337,8 @@ private fun AgyRemoteRoot(
                             previousSession.wipe()
                         }
                     }
+                    manualLocked = false
+                    hasSavedCookie = appVm.pairingClient.hasSavedSessionCookie()
                     currentRoute = AppRoute.Workspace
                 }.onFailure { err ->
                     if (err !is GetCredentialCancellationException) {
@@ -287,7 +351,25 @@ private fun AgyRemoteRoot(
         }
     }
 
+    LaunchedEffect(isPaired, uiLocked, manualLocked, activeSession?.sid) {
+        val liveSession = activeSession
+        val hasLiveUnexpiredSession = liveSession != null && !liveSession.isExpired()
+        if (
+            isPaired &&
+            uiLocked &&
+            !manualLocked &&
+            !cookieAutoAttempted &&
+            !hasLiveUnexpiredSession &&
+            appVm.pairingClient.hasSavedSessionCookie()
+        ) {
+            cookieAutoAttempted = true
+            performCookieUnlock(isAuto = true)
+        }
+    }
+
     if (uiLocked || !isPaired) {
+        val liveSession = activeSession
+        val hasLiveUnexpiredSession = liveSession != null && !liveSession.isExpired()
         LockAndPairScreen(
             isPaired = isPaired,
             pairedHost = pairedIdentity?.host,
@@ -297,21 +379,28 @@ private fun AgyRemoteRoot(
             onPairedSuccess = {
                 isPaired = appVm.vault.isPaired()
                 pairedIdentity = appVm.vault.loadPairedIdentity()
+                hasSavedCookie = appVm.pairingClient.hasSavedSessionCookie()
                 lockError = null
                 performPasskeyUnlock()
             },
             onUnlockClick = { performPasskeyUnlock() },
             onResetPairing = {
                 scope.launch {
-                    appVm.sessionController.disconnectAndLock()
+                    appVm.sessionController.disconnectAndLock(revokeCookie = true)
                     appVm.vault.wipeAll()
                     isPaired = false
                     pairedIdentity = null
+                    hasSavedCookie = false
+                    manualLocked = false
+                    cookieAutoAttempted = false
                     lockError = null
                     currentRoute = AppRoute.Workspace
                 }
             },
             onDismissError = { lockError = null },
+            isAutoConnecting = isAutoUnlocking,
+            hasSavedCookie = hasSavedCookie && !hasLiveUnexpiredSession,
+            onRetryCookieClick = { performCookieUnlock(isAuto = false) },
         )
         return
     }
@@ -338,6 +427,7 @@ private fun AgyRemoteRoot(
                 onOpenSettings = { currentRoute = AppRoute.Settings },
                 onLock = {
                     scope.launch {
+                        manualLocked = true
                         appVm.sessionController.lockUi()
                     }
                 },
@@ -395,16 +485,21 @@ private fun AgyRemoteRoot(
                 onThemeModeChange = appVm.prefs::setThemeMode,
                 onLockAndDisconnect = {
                     scope.launch {
-                        appVm.sessionController.disconnectAndLock()
+                        manualLocked = true
+                        appVm.sessionController.disconnectAndLock(revokeCookie = true)
+                        hasSavedCookie = appVm.pairingClient.hasSavedSessionCookie()
                         currentRoute = AppRoute.Workspace
                     }
                 },
                 onUnpairConfirmed = {
                     scope.launch {
-                        appVm.sessionController.disconnectAndLock()
+                        appVm.sessionController.disconnectAndLock(revokeCookie = true)
                         appVm.vault.wipeAll()
                         isPaired = false
                         pairedIdentity = null
+                        hasSavedCookie = false
+                        manualLocked = false
+                        cookieAutoAttempted = false
                         currentRoute = AppRoute.Workspace
                     }
                 },

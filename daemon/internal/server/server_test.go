@@ -1122,3 +1122,230 @@ func TestWebSocketOriginPatternsRespectConfiguredRPID(t *testing.T) {
 		t.Fatalf("expected unrelated origin to be rejected")
 	}
 }
+
+func TestHTTPCookieAuthRoutesAndWS(t *testing.T) {
+	tmp := t.TempDir()
+	statePath := filepath.Join(tmp, "state.json")
+	st1, err := store.Open(statePath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	authMgr1, err := auth.NewManager(auth.Config{
+		RPID:      "rc.example.com",
+		RPName:    "AgyRemote",
+		RPOrigins: []string{"https://rc.example.com"},
+	}, st1, &testWebAuthnVerifier{})
+	if err != nil {
+		t.Fatalf("auth.NewManager: %v", err)
+	}
+
+	clientStatic, err := agycrypto.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair: %v", err)
+	}
+	if err := st1.SaveDevice(store.PairedDevice{
+		ID:             "dev-http-cookie",
+		Name:           "Pixel",
+		DevicePub:      clientStatic.Public,
+		CredentialID:   []byte("cred-http-cookie"),
+		CredentialJSON: []byte(`{"id":"cred-http-cookie"}`),
+		PairedAt:       time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("SaveDevice: %v", err)
+	}
+
+	srv1 := NewServer(Deps{Auth: authMgr1, Store: st1, RPID: "rc.example.com"})
+	ts1 := httptest.NewServer(srv1.Handler())
+	defer ts1.Close()
+
+	// Step 1: regular passkey login to mint session_cookie.
+	cEph1, _ := agycrypto.GenerateKeyPair()
+	beginBody1, _ := json.Marshal(map[string]string{
+		"device_id": "dev-http-cookie",
+		"c_eph":     base64.RawURLEncoding.EncodeToString(cEph1.Public[:]),
+	})
+	resp1, err := http.Post(ts1.URL+"/api/v1/auth/begin", "application/json", bytes.NewReader(beginBody1))
+	if err != nil {
+		t.Fatalf("auth/begin: %v", err)
+	}
+	var beginOut1 struct {
+		HandshakeID     string          `json:"handshake_id"`
+		SEph            string          `json:"s_eph"`
+		WebAuthnOptions json.RawMessage `json:"webauthn_options"`
+	}
+	_ = json.NewDecoder(resp1.Body).Decode(&beginOut1)
+	_ = resp1.Body.Close()
+
+	var waOpts struct {
+		Challenge string `json:"challenge"`
+	}
+	_ = json.Unmarshal(beginOut1.WebAuthnOptions, &waOpts)
+	ch1, _ := base64.RawURLEncoding.DecodeString(waOpts.Challenge)
+	sEph1Raw, _ := base64.RawURLEncoding.DecodeString(beginOut1.SEph)
+	var sEph1 [32]byte
+	copy(sEph1[:], sEph1Raw)
+	keys1, err := agycrypto.DeriveClientSession(clientStatic.Private, cEph1.Private, st1.ServerKey().Public, sEph1, ch1)
+	if err != nil {
+		t.Fatalf("DeriveClientSession 1: %v", err)
+	}
+	hc1 := agycrypto.NewFrameCipher(beginOut1.HandshakeID, keys1.ClientToServer, keys1.ServerToClient, agycrypto.DirC2S, agycrypto.DirS2C)
+	finFrame1, _ := hc1.EncryptWithSeq(0, []byte(`{"assertion":"ok"}`))
+	finBody1, _ := json.Marshal(map[string]string{
+		"handshake_id": beginOut1.HandshakeID,
+		"frame":        base64.RawURLEncoding.EncodeToString(finFrame1),
+	})
+	finResp1, err := http.Post(ts1.URL+"/api/v1/auth/finish", "application/json", bytes.NewReader(finBody1))
+	if err != nil {
+		t.Fatalf("auth/finish: %v", err)
+	}
+	var finOut1 struct {
+		Frame string `json:"frame"`
+	}
+	_ = json.NewDecoder(finResp1.Body).Decode(&finOut1)
+	_ = finResp1.Body.Close()
+	finRaw1, _ := base64.RawURLEncoding.DecodeString(finOut1.Frame)
+	finPlain1, err := hc1.DecryptWithSeq(0, finRaw1)
+	if err != nil {
+		t.Fatalf("decrypt auth/finish: %v", err)
+	}
+	var session1 struct {
+		SessionCookie string `json:"session_cookie"`
+	}
+	_ = json.Unmarshal(finPlain1, &session1)
+	if session1.SessionCookie == "" {
+		t.Fatalf("expected session_cookie from /api/v1/auth/finish")
+	}
+
+	// Step 2: Simulate daemon restart with new store, new auth.Manager, new Server.
+	st2, err := store.Open(statePath)
+	if err != nil {
+		t.Fatalf("store.Open(restart): %v", err)
+	}
+	authMgr2, err := auth.NewManager(auth.Config{
+		RPID:      "rc.example.com",
+		RPName:    "AgyRemote",
+		RPOrigins: []string{"https://rc.example.com"},
+	}, st2, &testWebAuthnVerifier{})
+	if err != nil {
+		t.Fatalf("auth.NewManager(restart): %v", err)
+	}
+	srv2 := NewServer(Deps{Auth: authMgr2, Store: st2, RPID: "rc.example.com"})
+	ts2 := httptest.NewServer(srv2.Handler())
+	defer ts2.Close()
+
+	cEph2, _ := agycrypto.GenerateKeyPair()
+	cbBody, _ := json.Marshal(map[string]string{
+		"device_id": "dev-http-cookie",
+		"c_eph":     base64.RawURLEncoding.EncodeToString(cEph2.Public[:]),
+	})
+	cbResp, err := http.Post(ts2.URL+"/api/v1/auth/cookie/begin", "application/json", bytes.NewReader(cbBody))
+	if err != nil {
+		t.Fatalf("auth/cookie/begin: %v", err)
+	}
+	if cbResp.StatusCode != http.StatusOK {
+		t.Fatalf("auth/cookie/begin status %d", cbResp.StatusCode)
+	}
+	var cbOut struct {
+		HandshakeID  string `json:"handshake_id"`
+		SEph         string `json:"s_eph"`
+		Challenge    string `json:"challenge"`
+		HandshakeTag string `json:"handshake_tag"`
+	}
+	_ = json.NewDecoder(cbResp.Body).Decode(&cbOut)
+	_ = cbResp.Body.Close()
+
+	sEph2Raw, _ := base64.RawURLEncoding.DecodeString(cbOut.SEph)
+	var sEph2 [32]byte
+	copy(sEph2[:], sEph2Raw)
+	ch2, _ := base64.RawURLEncoding.DecodeString(cbOut.Challenge)
+	tag2, _ := base64.RawURLEncoding.DecodeString(cbOut.HandshakeTag)
+	keys2, err := agycrypto.DeriveClientSession(clientStatic.Private, cEph2.Private, st2.ServerKey().Public, sEph2, ch2)
+	if err != nil {
+		t.Fatalf("DeriveClientSession 2: %v", err)
+	}
+	if !agycrypto.VerifyHandshakeTag(keys2.TagKey, "dev-http-cookie", cEph2.Public, sEph2, ch2, tag2) {
+		t.Fatalf("cookie handshake_tag mismatch")
+	}
+
+	hc2 := agycrypto.NewFrameCipher(cbOut.HandshakeID, keys2.ClientToServer, keys2.ServerToClient, agycrypto.DirC2S, agycrypto.DirS2C)
+	cfPlainReq, _ := json.Marshal(map[string]string{"session_cookie": session1.SessionCookie})
+	cfFrame, _ := hc2.EncryptWithSeq(0, cfPlainReq)
+	cfBody, _ := json.Marshal(map[string]string{
+		"handshake_id": cbOut.HandshakeID,
+		"frame":        base64.RawURLEncoding.EncodeToString(cfFrame),
+	})
+	cfResp, err := http.Post(ts2.URL+"/api/v1/auth/cookie/finish", "application/json", bytes.NewReader(cfBody))
+	if err != nil {
+		t.Fatalf("auth/cookie/finish: %v", err)
+	}
+	if cfResp.StatusCode != http.StatusOK {
+		t.Fatalf("auth/cookie/finish status %d", cfResp.StatusCode)
+	}
+	var cfOut struct {
+		Frame string `json:"frame"`
+	}
+	_ = json.NewDecoder(cfResp.Body).Decode(&cfOut)
+	_ = cfResp.Body.Close()
+	cfRaw, _ := base64.RawURLEncoding.DecodeString(cfOut.Frame)
+	cfPlain, err := hc2.DecryptWithSeq(0, cfRaw)
+	if err != nil {
+		t.Fatalf("decrypt auth/cookie/finish: %v", err)
+	}
+	var session2 struct {
+		SID         string `json:"sid"`
+		ResumeToken string `json:"resume_token"`
+	}
+	_ = json.Unmarshal(cfPlain, &session2)
+	if session2.SID == "" {
+		t.Fatalf("expected sid from cookie/finish")
+	}
+
+	// Step 3: Verify WS connection works with cookie-authenticated session.
+	wsURL := "ws" + strings.TrimPrefix(ts2.URL, "http") + "/ws?sid=" + session2.SID
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Origin": []string{"https://rc.example.com"}},
+	})
+	if err != nil {
+		t.Fatalf("ws dial after cookie auth: %v", err)
+	}
+	wsCipher := agycrypto.NewFrameCipher(session2.SID, keys2.ClientToServer, keys2.ServerToClient, agycrypto.DirC2S, agycrypto.DirS2C)
+	pingFrame, _ := wsCipher.Encrypt([]byte(`{"type":"request","id":"p-1","method":"unknown.ping","params":{}}`))
+	if err := conn.Write(ctx, websocket.MessageBinary, pingFrame); err != nil {
+		t.Fatalf("ws write: %v", err)
+	}
+	_, respBytes, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatalf("ws read: %v", err)
+	}
+	respPlain, err := wsCipher.Decrypt(respBytes)
+	if err != nil || !strings.Contains(string(respPlain), "unknown_method") {
+		t.Fatalf("unexpected decrypted ws response: err=%v plain=%q", err, respPlain)
+	}
+	_ = conn.Close(websocket.StatusNormalClosure, "ok")
+
+	// Step 4: Logout with revoke_cookie=true causes subsequent cookie/begin to return 401.
+	logoutKey, _ := agycrypto.DeriveSubkey(keys2.ClientToServer, "agyremote-v1-logout:"+session2.SID)
+	logoutCipher := agycrypto.NewFrameCipher("logout:"+session2.SID, logoutKey, [32]byte{}, agycrypto.DirC2S, agycrypto.DirS2C)
+	logoutPlain, _ := json.Marshal(map[string]any{"resume_token": session2.ResumeToken, "revoke_cookie": true})
+	logoutFrame, _ := logoutCipher.EncryptWithSeq(0, logoutPlain)
+	logoutBody, _ := json.Marshal(map[string]string{
+		"sid":   session2.SID,
+		"frame": base64.RawURLEncoding.EncodeToString(logoutFrame),
+	})
+	logoutResp, err := http.Post(ts2.URL+"/api/v1/auth/logout", "application/json", bytes.NewReader(logoutBody))
+	if err != nil || logoutResp.StatusCode != http.StatusOK {
+		t.Fatalf("logout failed: err=%v status=%v", err, logoutResp)
+	}
+	_ = logoutResp.Body.Close()
+
+	cbRespAfter, err := http.Post(ts2.URL+"/api/v1/auth/cookie/begin", "application/json", bytes.NewReader(cbBody))
+	if err != nil {
+		t.Fatalf("cookie/begin after revoke: %v", err)
+	}
+	_ = cbRespAfter.Body.Close()
+	if cbRespAfter.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after logout revoke_cookie=true, got %d", cbRespAfter.StatusCode)
+	}
+}

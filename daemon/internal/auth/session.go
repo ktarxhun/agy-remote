@@ -2,6 +2,7 @@ package auth
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
@@ -15,22 +16,24 @@ import (
 )
 
 const (
-	defaultRPID           = "rc.example.com"
-	defaultRPName         = "AgyRemote"
-	defaultSessionHardTTL = 12 * time.Hour
-	defaultPairTTL        = 5 * time.Minute
-	pendingHandshakeTTL   = 2 * time.Minute
-	maxPendingHandshakes  = 128
-	maxAuthBodyBytes      = 1 << 20
+	defaultRPID             = "rc.example.com"
+	defaultRPName           = "AgyRemote"
+	defaultSessionHardTTL   = 12 * time.Hour
+	defaultSessionCookieTTL = 30 * 24 * time.Hour
+	defaultPairTTL          = 5 * time.Minute
+	pendingHandshakeTTL     = 2 * time.Minute
+	maxPendingHandshakes    = 128
+	maxAuthBodyBytes        = 1 << 20
 )
 
 // Config configures Relying Party metadata and pairing/session lifetimes.
 type Config struct {
-	RPID           string
-	RPName         string
-	RPOrigins      []string
-	SessionHardTTL time.Duration
-	PairTTL        time.Duration
+	RPID             string
+	RPName           string
+	RPOrigins        []string
+	SessionHardTTL   time.Duration
+	SessionCookieTTL time.Duration
+	PairTTL          time.Duration
 }
 
 func (c Config) withDefaults() Config {
@@ -45,6 +48,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.SessionHardTTL <= 0 {
 		c.SessionHardTTL = defaultSessionHardTTL
+	}
+	if c.SessionCookieTTL <= 0 {
+		c.SessionCookieTTL = defaultSessionCookieTTL
 	}
 	if c.PairTTL <= 0 {
 		c.PairTTL = defaultPairTTL
@@ -83,19 +89,29 @@ type pendingHandshake struct {
 	expiresAt       time.Time
 }
 
-// Manager coordinates pairing windows, 3-DH WebAuthn login, session resume, and logout.
+type pendingCookieHandshake struct {
+	id        string
+	deviceID  string
+	keys      agycrypto.SessionKeys
+	createdAt time.Time
+	expiresAt time.Time
+}
+
+// Manager coordinates pairing windows, 3-DH WebAuthn login, session cookie auth,
+// session resume, and logout.
 type Manager struct {
 	cfg      Config
 	store    *store.Store
 	verifier WebAuthnVerifier
 	now      func() time.Time
 
-	mu          sync.Mutex
-	pairing     *pairingWindow
-	pending     map[string]*pendingHandshake
-	sessions    map[string]*ActiveSession
-	deviceMusMu sync.Mutex
-	deviceMus   map[string]*sync.Mutex
+	mu            sync.Mutex
+	pairing       *pairingWindow
+	pending       map[string]*pendingHandshake
+	cookiePending map[string]*pendingCookieHandshake
+	sessions      map[string]*ActiveSession
+	deviceMusMu   sync.Mutex
+	deviceMus     map[string]*sync.Mutex
 }
 
 // NewManager creates an auth Manager. When verifier is nil, a production
@@ -113,13 +129,14 @@ func NewManager(cfg Config, st *store.Store, verifier WebAuthnVerifier) (*Manage
 		}
 	}
 	return &Manager{
-		cfg:       cfg,
-		store:     st,
-		verifier:  verifier,
-		now:       time.Now,
-		pending:   make(map[string]*pendingHandshake),
-		sessions:  make(map[string]*ActiveSession),
-		deviceMus: make(map[string]*sync.Mutex),
+		cfg:           cfg,
+		store:         st,
+		verifier:      verifier,
+		now:           time.Now,
+		pending:       make(map[string]*pendingHandshake),
+		cookiePending: make(map[string]*pendingCookieHandshake),
+		sessions:      make(map[string]*ActiveSession),
+		deviceMus:     make(map[string]*sync.Mutex),
 	}, nil
 }
 
@@ -155,10 +172,23 @@ type frameResp struct {
 	Frame string `json:"frame"`
 }
 
+type authCookieBeginResp struct {
+	HandshakeID  string `json:"handshake_id"`
+	SEph         string `json:"s_eph"`
+	Challenge    string `json:"challenge"`
+	HandshakeTag string `json:"handshake_tag"`
+}
+
 type authFinishPlaintext struct {
-	SID         string `json:"sid"`
-	ResumeToken string `json:"resume_token"`
-	ExpiresAt   string `json:"expires_at"`
+	SID             string `json:"sid"`
+	ResumeToken     string `json:"resume_token"`
+	ExpiresAt       string `json:"expires_at"`
+	SessionCookie   string `json:"session_cookie,omitempty"`
+	CookieExpiresAt string `json:"cookie_expires_at,omitempty"`
+}
+
+type authCookieFinishReqPayload struct {
+	SessionCookie string `json:"session_cookie"`
 }
 
 type authResumeReq struct {
@@ -168,7 +198,8 @@ type authResumeReq struct {
 }
 
 type resumeTokenPayload struct {
-	ResumeToken string `json:"resume_token"`
+	ResumeToken  string `json:"resume_token"`
+	RevokeCookie bool   `json:"revoke_cookie,omitempty"`
 }
 
 type authResumePlaintext struct {
@@ -344,32 +375,35 @@ func (m *Manager) HandleAuthFinish(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	sid, err := randomToken(24)
+	sessionCookie, err := randomBytes(32)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "failed to allocate session id")
+		writeJSONError(w, http.StatusInternalServerError, "failed to allocate session cookie")
 		return
 	}
-	resumeToken, err := randomToken(32)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "failed to allocate resume token")
+	defer clear(sessionCookie)
+	cookieHash := sha256.Sum256(sessionCookie)
+	cookieExpiresAt := now.Add(m.cfg.SessionCookieTTL).UTC()
+	if err := m.store.SetDeviceCookie(dev.ID, cookieHash[:], cookieExpiresAt); err != nil {
+		if errors.Is(err, store.ErrDeviceNotFound) {
+			writeJSONError(w, http.StatusUnauthorized, "device revoked")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "failed to persist session cookie")
 		return
 	}
 
-	expiresAt := now.Add(m.cfg.SessionHardTTL).UTC()
-	sess := &ActiveSession{
-		SID:         sid,
-		DeviceID:    dev.ID,
-		ResumeToken: resumeToken,
-		ExpiresAt:   expiresAt,
-		Cipher:      agycrypto.NewFrameCipher(sid, ph.keys.ServerToClient, ph.keys.ClientToServer, agycrypto.DirS2C, agycrypto.DirC2S),
-		c2sKey:      ph.keys.ClientToServer,
-		s2cKey:      ph.keys.ServerToClient,
+	sess, err := m.issueSession(dev.ID, ph.keys, now)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
 	}
 
 	respPlain, err := json.Marshal(authFinishPlaintext{
-		SID:         sid,
-		ResumeToken: resumeToken,
-		ExpiresAt:   expiresAt.Format(time.RFC3339Nano),
+		SID:             sess.SID,
+		ResumeToken:     sess.ResumeToken,
+		ExpiresAt:       sess.ExpiresAt.Format(time.RFC3339Nano),
+		SessionCookie:   base64.RawURLEncoding.EncodeToString(sessionCookie),
+		CookieExpiresAt: cookieExpiresAt.Format(time.RFC3339Nano),
 	})
 	if err != nil {
 		sess.wipe()
@@ -383,16 +417,220 @@ func (m *Manager) HandleAuthFinish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	m.mu.Lock()
-	if _, stillPaired := m.store.GetDevice(dev.ID); !stillPaired {
-		m.mu.Unlock()
-		sess.wipe()
+	if !m.registerSession(dev.ID, sess, now) {
 		writeJSONError(w, http.StatusUnauthorized, "device revoked")
 		return
 	}
-	m.pruneSessionsLocked(now)
-	m.sessions[sid] = sess
+
+	writeJSON(w, http.StatusOK, frameResp{
+		Frame: base64.RawURLEncoding.EncodeToString(respFrame),
+	})
+}
+
+// HandleAuthCookieBegin runs the server half of a fresh 3-DH X25519 handshake
+// for persistent session-cookie re-authentication without triggering a WebAuthn prompt.
+func (m *Manager) HandleAuthCookieBegin(w http.ResponseWriter, r *http.Request) {
+	if !requirePost(w, r) {
+		return
+	}
+
+	var req authBeginReq
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	if req.DeviceID == "" {
+		writeJSONError(w, http.StatusBadRequest, "missing device_id")
+		return
+	}
+	cEphPub, err := decodeKey32(req.CEph)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid c_eph")
+		return
+	}
+
+	now := m.now()
+	dev, ok := m.store.GetDevice(req.DeviceID)
+	if !ok || len(dev.SessionCookieHash) != sha256.Size || !now.Before(dev.SessionCookieExpiresAt) {
+		writeJSONError(w, http.StatusUnauthorized, "session cookie unavailable or expired")
+		return
+	}
+
+	challenge, err := randomBytes(32)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "failed to allocate challenge")
+		return
+	}
+	defer clear(challenge)
+
+	sEph, err := agycrypto.GenerateKeyPair()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "failed to generate ephemeral key")
+		return
+	}
+	defer sEph.Wipe()
+
+	serverKey := m.store.ServerKey()
+	defer serverKey.Wipe()
+
+	keys, err := agycrypto.DeriveServerSession(serverKey.Private, sEph.Private, dev.DevicePub, cEphPub, challenge)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "handshake key derivation failed")
+		return
+	}
+
+	tag := agycrypto.ComputeHandshakeTag(keys.TagKey, dev.ID, cEphPub, sEph.Public, challenge)
+	clear(keys.TagKey[:])
+
+	handshakeID, err := randomToken(16)
+	if err != nil {
+		keys.Wipe()
+		writeJSONError(w, http.StatusInternalServerError, "failed to allocate handshake id")
+		return
+	}
+
+	ph := &pendingCookieHandshake{
+		id:        handshakeID,
+		deviceID:  dev.ID,
+		keys:      keys,
+		createdAt: now,
+		expiresAt: now.Add(pendingHandshakeTTL),
+	}
+
+	m.mu.Lock()
+	m.pruneCookiePendingLocked(now)
+	if len(m.cookiePending) >= maxPendingHandshakes {
+		m.evictOldestCookiePendingLocked()
+	}
+	m.cookiePending[handshakeID] = ph
 	m.mu.Unlock()
+
+	writeJSON(w, http.StatusOK, authCookieBeginResp{
+		HandshakeID:  handshakeID,
+		SEph:         base64.RawURLEncoding.EncodeToString(sEph.Public[:]),
+		Challenge:    base64.RawURLEncoding.EncodeToString(challenge),
+		HandshakeTag: base64.RawURLEncoding.EncodeToString(tag),
+	})
+}
+
+// HandleAuthCookieFinish verifies the encrypted seq=0 session cookie against the
+// stored SHA-256 hash, slides the cookie TTL, and mints a fresh ActiveSession.
+func (m *Manager) HandleAuthCookieFinish(w http.ResponseWriter, r *http.Request) {
+	if !requirePost(w, r) {
+		return
+	}
+
+	var req authFinishReq
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	if req.HandshakeID == "" || req.Frame == "" {
+		writeJSONError(w, http.StatusBadRequest, "missing handshake_id or frame")
+		return
+	}
+	frameBytes, err := base64.RawURLEncoding.DecodeString(req.Frame)
+	if err != nil {
+		writeJSONError(w, http.StatusUnauthorized, "invalid encrypted frame")
+		return
+	}
+
+	m.mu.Lock()
+	ph, ok := m.cookiePending[req.HandshakeID]
+	if ok {
+		delete(m.cookiePending, req.HandshakeID)
+	}
+	m.mu.Unlock()
+
+	if !ok {
+		writeJSONError(w, http.StatusUnauthorized, "unknown or expired handshake")
+		return
+	}
+	defer ph.keys.Wipe()
+
+	now := m.now()
+	if !now.Before(ph.expiresAt) {
+		writeJSONError(w, http.StatusUnauthorized, "handshake expired")
+		return
+	}
+
+	hsCipher := agycrypto.NewFrameCipher(req.HandshakeID, ph.keys.ServerToClient, ph.keys.ClientToServer, agycrypto.DirS2C, agycrypto.DirC2S)
+	defer hsCipher.Wipe()
+
+	plain, err := hsCipher.DecryptWithSeq(0, frameBytes)
+	if err != nil {
+		writeJSONError(w, http.StatusUnauthorized, "frame decryption failed")
+		return
+	}
+	defer clear(plain)
+
+	var body authCookieFinishReqPayload
+	if err := json.Unmarshal(plain, &body); err != nil || body.SessionCookie == "" {
+		writeJSONError(w, http.StatusUnauthorized, "invalid cookie payload")
+		return
+	}
+	rawCookie, err := base64.RawURLEncoding.DecodeString(body.SessionCookie)
+	if err != nil || len(rawCookie) != 32 {
+		clear(rawCookie)
+		writeJSONError(w, http.StatusUnauthorized, "invalid session cookie")
+		return
+	}
+	defer clear(rawCookie)
+
+	devMu := m.deviceLock(ph.deviceID)
+	devMu.Lock()
+	defer devMu.Unlock()
+
+	dev, ok := m.store.GetDevice(ph.deviceID)
+	if !ok || len(dev.SessionCookieHash) != sha256.Size || !now.Before(dev.SessionCookieExpiresAt) {
+		writeJSONError(w, http.StatusUnauthorized, "session cookie unavailable or expired")
+		return
+	}
+
+	sum := sha256.Sum256(rawCookie)
+	if subtle.ConstantTimeCompare(sum[:], dev.SessionCookieHash) != 1 {
+		writeJSONError(w, http.StatusUnauthorized, "session cookie mismatch")
+		return
+	}
+
+	newCookieExp := now.Add(m.cfg.SessionCookieTTL).UTC()
+	if err := m.store.SetDeviceCookie(dev.ID, dev.SessionCookieHash, newCookieExp); err != nil {
+		if errors.Is(err, store.ErrDeviceNotFound) {
+			writeJSONError(w, http.StatusUnauthorized, "device revoked")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "failed to extend session cookie")
+		return
+	}
+
+	sess, err := m.issueSession(dev.ID, ph.keys, now)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	respPlain, err := json.Marshal(authFinishPlaintext{
+		SID:             sess.SID,
+		ResumeToken:     sess.ResumeToken,
+		ExpiresAt:       sess.ExpiresAt.Format(time.RFC3339Nano),
+		CookieExpiresAt: newCookieExp.Format(time.RFC3339Nano),
+	})
+	if err != nil {
+		sess.wipe()
+		writeJSONError(w, http.StatusInternalServerError, "failed to encode session payload")
+		return
+	}
+	respFrame, err := hsCipher.EncryptWithSeq(0, respPlain)
+	if err != nil {
+		sess.wipe()
+		writeJSONError(w, http.StatusInternalServerError, "failed to encrypt session payload")
+		return
+	}
+
+	if !m.registerSession(dev.ID, sess, now) {
+		writeJSONError(w, http.StatusUnauthorized, "device revoked")
+		return
+	}
 
 	writeJSON(w, http.StatusOK, frameResp{
 		Frame: base64.RawURLEncoding.EncodeToString(respFrame),
@@ -558,16 +796,17 @@ func (m *Manager) HandleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	}
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
 
 	sess, ok := m.sessions[req.SID]
 	if !ok {
+		m.mu.Unlock()
 		writeJSONError(w, http.StatusUnauthorized, "unknown session")
 		return
 	}
 
 	logoutKey, err := agycrypto.DeriveSubkey(sess.c2sKey, "agyremote-v1-logout:"+req.SID)
 	if err != nil {
+		m.mu.Unlock()
 		writeJSONError(w, http.StatusInternalServerError, "failed to derive logout key")
 		return
 	}
@@ -578,21 +817,37 @@ func (m *Manager) HandleAuthLogout(w http.ResponseWriter, r *http.Request) {
 
 	pt, err := logoutCipher.DecryptWithSeq(0, frameBytes)
 	if err != nil {
+		m.mu.Unlock()
 		writeJSONError(w, http.StatusUnauthorized, "logout authentication failed")
 		return
 	}
 	var tokenBody resumeTokenPayload
 	if err := json.Unmarshal(pt, &tokenBody); err != nil {
+		m.mu.Unlock()
 		writeJSONError(w, http.StatusUnauthorized, "invalid logout payload")
 		return
 	}
 	if !equalConstantTime(tokenBody.ResumeToken, sess.ResumeToken) {
+		m.mu.Unlock()
 		writeJSONError(w, http.StatusUnauthorized, "resume token mismatch")
 		return
 	}
 
+	deviceID := sess.DeviceID
 	delete(m.sessions, req.SID)
 	sess.wipe()
+	m.mu.Unlock()
+
+	if tokenBody.RevokeCookie && deviceID != "" {
+		devMu := m.deviceLock(deviceID)
+		devMu.Lock()
+		clearErr := m.store.ClearDeviceCookie(deviceID)
+		devMu.Unlock()
+		if clearErr != nil && !errors.Is(clearErr, store.ErrDeviceNotFound) {
+			writeJSONError(w, http.StatusInternalServerError, "failed to revoke session cookie")
+			return
+		}
+	}
 
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -638,6 +893,79 @@ func (m *Manager) RevokeDeviceSessions(deviceID string) {
 			delete(m.sessions, sid)
 			sess.wipe()
 		}
+	}
+	for id, ph := range m.pending {
+		if ph.deviceID == deviceID {
+			ph.keys.Wipe()
+			clear(ph.webAuthnSession)
+			delete(m.pending, id)
+		}
+	}
+	for id, ph := range m.cookiePending {
+		if ph.deviceID == deviceID {
+			ph.keys.Wipe()
+			delete(m.cookiePending, id)
+		}
+	}
+}
+
+func (m *Manager) issueSession(deviceID string, keys agycrypto.SessionKeys, now time.Time) (*ActiveSession, error) {
+	sid, err := randomToken(24)
+	if err != nil {
+		return nil, errors.New("failed to allocate session id")
+	}
+	resumeToken, err := randomToken(32)
+	if err != nil {
+		return nil, errors.New("failed to allocate resume token")
+	}
+	expiresAt := now.Add(m.cfg.SessionHardTTL).UTC()
+	return &ActiveSession{
+		SID:         sid,
+		DeviceID:    deviceID,
+		ResumeToken: resumeToken,
+		ExpiresAt:   expiresAt,
+		Cipher:      agycrypto.NewFrameCipher(sid, keys.ServerToClient, keys.ClientToServer, agycrypto.DirS2C, agycrypto.DirC2S),
+		c2sKey:      keys.ClientToServer,
+		s2cKey:      keys.ServerToClient,
+	}, nil
+}
+
+func (m *Manager) registerSession(deviceID string, sess *ActiveSession, now time.Time) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if _, stillPaired := m.store.GetDevice(deviceID); !stillPaired {
+		sess.wipe()
+		return false
+	}
+	m.pruneSessionsLocked(now)
+	m.sessions[sess.SID] = sess
+	return true
+}
+
+func (m *Manager) pruneCookiePendingLocked(now time.Time) {
+	for id, ph := range m.cookiePending {
+		if !now.Before(ph.expiresAt) {
+			ph.keys.Wipe()
+			delete(m.cookiePending, id)
+		}
+	}
+}
+
+func (m *Manager) evictOldestCookiePendingLocked() {
+	var oldestID string
+	var oldestTime time.Time
+	for id, ph := range m.cookiePending {
+		if oldestID == "" || ph.createdAt.Before(oldestTime) {
+			oldestID = id
+			oldestTime = ph.createdAt
+		}
+	}
+	if oldestID != "" {
+		if ph := m.cookiePending[oldestID]; ph != nil {
+			ph.keys.Wipe()
+		}
+		delete(m.cookiePending, oldestID)
 	}
 }
 

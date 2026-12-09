@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -3256,5 +3257,477 @@ func TestQuotaRecoveryInvokesOnSwapUpdated(t *testing.T) {
 	defer mu.Unlock()
 	if len(gotUpdated) == 0 || gotUpdated[len(gotUpdated)-1].ActiveEmail != "acct2@example.com" {
 		t.Fatalf("expected OnSwapUpdated with acct2@example.com after quota recovery, got %+v", gotUpdated)
+	}
+}
+
+func TestColdResumeCapturesCoalescedHistoryWithoutSideEffectsOrLiveSink(t *testing.T) {
+	ctx := context.Background()
+	projDir := t.TempDir()
+	swapper := newFakeSwapper("acct1@example.com", "acct2@example.com")
+	events := newEventCollector()
+
+	giantOutput := strings.Repeat("Z", 8192)
+	promptCalls := 0
+
+	factory := &fakeFactory{
+		swapper: swapper,
+		setup: func(idx int, proc *fakeACPProcess) {
+			proc.onSessionLoad = func(p *fakeACPProcess, _ json.RawMessage) (any, *RPCError) {
+				if idx == 0 {
+					_ = p.SendNotification("session/update", map[string]any{
+						"sessionId": "hist-rich-1",
+						"update": map[string]any{
+							"sessionUpdate": "user_message_chunk",
+							"content":       map[string]any{"type": "text", "text": "Inspect "},
+						},
+					})
+					_ = p.SendNotification("session/update", map[string]any{
+						"sessionId": "hist-rich-1",
+						"update": map[string]any{
+							"sessionUpdate": "user_message_chunk",
+							"content":       map[string]any{"type": "text", "text": "auth.go"},
+						},
+					})
+					_ = p.SendNotification("session/update", map[string]any{
+						"sessionId": "hist-rich-1",
+						"update": map[string]any{
+							"sessionUpdate": "agent_thought_chunk",
+							"content":       map[string]any{"type": "text", "text": "Thinking "},
+						},
+					})
+					_ = p.SendNotification("session/update", map[string]any{
+						"sessionId": "hist-rich-1",
+						"update": map[string]any{
+							"sessionUpdate": "agent_thought_chunk",
+							"content":       map[string]any{"type": "text", "text": "step 1."},
+						},
+					})
+					_ = p.SendNotification("session/update", map[string]any{
+						"sessionId": "hist-rich-1",
+						"update": map[string]any{
+							"sessionUpdate": "tool_call",
+							"toolCallId":    "tc-hist-1",
+							"name":          "read_file",
+							"kind":          "read",
+							"status":        "completed",
+							"args":          map[string]any{"path": "auth.go"},
+							"rawOutput":     giantOutput,
+						},
+					})
+					_ = p.SendNotification("session/update", map[string]any{
+						"sessionId": "hist-rich-1",
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": "Found "},
+						},
+					})
+					_ = p.SendNotification("session/update", map[string]any{
+						"sessionId": "hist-rich-1",
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": "no issues."},
+						},
+					})
+				}
+				return map[string]any{}, nil
+			}
+			proc.onSessionPrompt = func(p *fakeACPProcess, _ json.RawMessage) (any, *RPCError) {
+				promptCalls++
+				if idx == 0 {
+					// If historical tool_call wrongly set hadSideEffectTools=true, this 429 would pause for confirmation instead of auto-retrying.
+					return nil, &RPCError{Code: 429, Message: "RESOURCE_EXHAUSTED"}
+				}
+				_ = p.SendNotification("session/update", map[string]any{
+					"sessionId": "hist-rich-1",
+					"update": map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": "Auto-retried cleanly."},
+					},
+				})
+				return map[string]any{"stopReason": "end_turn"}, nil
+			}
+		},
+	}
+
+	sup := NewSupervisor(factory, swapper, nil, events.Sink)
+	defer sup.Close(ctx)
+
+	sum, err := sup.ResumeSession(ctx, "hist-rich-1", projDir)
+	if err != nil {
+		t.Fatalf("ResumeSession: %v", err)
+	}
+
+	// No live historical events should have been pushed to sink during ResumeSession.
+	for _, ev := range events.Snapshot() {
+		if ev.Kind == EventUserMessage || ev.Kind == EventThoughtDelta || ev.Kind == EventToolCall || ev.Kind == EventToolResult || ev.Kind == EventTextDelta || ev.Kind == EventTurnDone {
+			t.Fatalf("unexpected live sink event during cold ResumeSession: %+v", ev)
+		}
+	}
+
+	replayed := sup.ReplayEvents(sum.ThreadID, 0)
+	// Expected coalesced sequence: user_message, thought_delta, tool_call, tool_result, text_delta, turn_done(historical)
+	if len(replayed) != 6 {
+		t.Fatalf("ReplayEvents len = %d, want 6; events=%+v", len(replayed), replayed)
+	}
+	if replayed[0].Kind != EventUserMessage || !strings.Contains(string(replayed[0].Payload), "Inspect auth.go") {
+		t.Fatalf("replayed[0] = %s %s, want coalesced user_message 'Inspect auth.go'", replayed[0].Kind, replayed[0].Payload)
+	}
+	if replayed[1].Kind != EventThoughtDelta || !strings.Contains(string(replayed[1].Payload), "Thinking step 1.") {
+		t.Fatalf("replayed[1] = %s %s, want coalesced thought_delta", replayed[1].Kind, replayed[1].Payload)
+	}
+	if replayed[2].Kind != EventToolCall {
+		t.Fatalf("replayed[2] = %s, want tool_call", replayed[2].Kind)
+	}
+	var tcMap map[string]any
+	_ = json.Unmarshal(replayed[2].Payload, &tcMap)
+	if tcMap["title"] != "read_file" {
+		t.Fatalf("tool_call title fallback failed: %v", tcMap)
+	}
+	if tcMap["rawInput"] == nil && tcMap["input"] == nil {
+		t.Fatalf("tool_call input/args fallback failed: %v", tcMap)
+	}
+
+	if replayed[3].Kind != EventToolResult {
+		t.Fatalf("replayed[3] = %s, want tool_result", replayed[3].Kind)
+	}
+	var trMap map[string]any
+	_ = json.Unmarshal(replayed[3].Payload, &trMap)
+	if trMap["tool_call_id"] != "tc-hist-1" || trMap["status"] != "completed" {
+		t.Fatalf("tool_result fields mismatch: %v", trMap)
+	}
+	outStr, _ := trMap["output"].(string)
+	if len(outStr) > 4096 || len(outStr) == 0 {
+		t.Fatalf("tool_result output len = %d, want 1..4096", len(outStr))
+	}
+
+	if replayed[4].Kind != EventTextDelta || !strings.Contains(string(replayed[4].Payload), "Found no issues.") {
+		t.Fatalf("replayed[4] = %s %s, want coalesced text_delta", replayed[4].Kind, replayed[4].Payload)
+	}
+	if replayed[5].Kind != EventTurnDone || !strings.Contains(string(replayed[5].Payload), `"historical":true`) {
+		t.Fatalf("replayed[5] = %s %s, want turn_done historical=true", replayed[5].Kind, replayed[5].Payload)
+	}
+
+	// Verify hadSideEffectTools was NOT polluted by historical tool_call:
+	// sending a prompt that hits 429 must auto-retry without pausing in StatusWaitingSwapConfirm.
+	if err := sup.SendPrompt(ctx, sum.ThreadID, "Continue", nil); err != nil {
+		t.Fatalf("SendPrompt: %v", err)
+	}
+	events.WaitFor(t, 5*time.Second, "auto-retry text after historical resume", func(ev SessionEvent) bool {
+		return ev.ThreadID == sum.ThreadID && ev.Kind == EventTextDelta &&
+			strings.Contains(string(ev.Payload), "Auto-retried cleanly.")
+	})
+	events.WaitFor(t, 5*time.Second, "turn_done after auto-retry", func(ev SessionEvent) bool {
+		return ev.ThreadID == sum.ThreadID && ev.Kind == EventTurnDone
+	})
+}
+
+func TestListSessionsSpawnsDiscoveryWithClosedOrNonListThreadAndFiltersMissingDirs(t *testing.T) {
+	ctx := context.Background()
+	allowedRoot := t.TempDir()
+	existingProj := filepath.Join(allowedRoot, "existing-proj")
+	if err := os.MkdirAll(existingProj, 0o755); err != nil {
+		t.Fatalf("mkdir existingProj: %v", err)
+	}
+	deletedProj := filepath.Join(allowedRoot, "deleted-proj")
+
+	ws, err := workspace.NewService([]string{allowedRoot}, filepath.Join(t.TempDir(), "attach"), 0)
+	if err != nil {
+		t.Fatalf("workspace.NewService: %v", err)
+	}
+	swapper := newFakeSwapper("acct1@example.com")
+
+	factory := &fakeFactory{
+		swapper: swapper,
+		setup: func(idx int, proc *fakeACPProcess) {
+			if idx == 0 {
+				// First worker (used for tracked thread) does NOT advertise session/list!
+				proc.onInitialize = func(_ *fakeACPProcess, _ json.RawMessage) (any, *RPCError) {
+					return map[string]any{
+						"protocolVersion": 1,
+						"agentInfo":       map[string]any{"name": "no-list", "version": "1.0"},
+						"agentCapabilities": map[string]any{
+							"loadSession": true,
+						},
+					}, nil
+				}
+				proc.onSessionNew = func(_ *fakeACPProcess, _ json.RawMessage) (any, *RPCError) {
+					return map[string]any{"sessionId": "conv-tracked-1"}, nil
+				}
+				return
+			}
+			// Discovery worker advertises session/list and returns valid + deleted + >50 sessions.
+			proc.onSessionList = func(_ *fakeACPProcess, _ json.RawMessage) (any, *RPCError) {
+				sessions := make([]map[string]any, 0, 56)
+				sessions = append(sessions, map[string]any{
+					"sessionId": "hist-deleted-dir",
+					"cwd":       deletedProj,
+					"title":     "Deleted Project",
+					"updatedAt": "2026-12-09T12:00:00Z",
+				})
+				base := time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)
+				for i := 0; i < 55; i++ {
+					sessions = append(sessions, map[string]any{
+						"sessionId": fmt.Sprintf("hist-%02d", i),
+						"cwd":       existingProj,
+						"title":     fmt.Sprintf("Hist %02d", i),
+						"updatedAt": base.Add(time.Duration(i) * time.Minute).Format(time.RFC3339),
+					})
+				}
+				return map[string]any{"sessions": sessions}, nil
+			}
+		},
+	}
+
+	sup := NewSupervisor(factory, swapper, ws, nil)
+	defer sup.Close(ctx)
+
+	// Create a tracked thread whose worker does not support session/list (and even close it).
+	tracked, err := sup.CreateSession(ctx, existingProj, "", "", "")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	_ = factory.Workers()[0].Close()
+
+	listed, err := sup.ListSessions(ctx)
+	if err != nil {
+		t.Fatalf("ListSessions: %v", err)
+	}
+
+	// Expect 1 tracked + 50 capped discovered sessions = 51, with deleted-dir excluded.
+	if len(listed) != 51 {
+		t.Fatalf("ListSessions len = %d, want 51 (1 tracked + 50 capped discovered)", len(listed))
+	}
+	foundTracked := false
+	for _, s := range listed {
+		if s.ConversationID == "hist-deleted-dir" {
+			t.Fatalf("ListSessions included non-existent directory session: %+v", s)
+		}
+		if s.ConversationID == "hist-00" {
+			t.Fatalf("oldest discovered session hist-00 should have been trimmed by cap 50")
+		}
+		if s.ThreadID == tracked.ThreadID {
+			foundTracked = true
+		}
+	}
+	if !foundTracked {
+		t.Fatalf("tracked session missing from ListSessions")
+	}
+}
+
+func TestLoadOrResumeOnWorkerRespectsCapabilitiesAndWrapsErrors(t *testing.T) {
+	ctx := context.Background()
+	projDir := t.TempDir()
+	swapper := newFakeSwapper("acct1@example.com")
+
+	var loadCalled atomic.Bool
+	var resumeCalled atomic.Bool
+
+	factory := &fakeFactory{
+		swapper: swapper,
+		setup: func(idx int, proc *fakeACPProcess) {
+			if idx == 0 {
+				// Advertises ONLY sessionCapabilities.resume (no loadSession) -> must call session/resume directly.
+				proc.onInitialize = func(_ *fakeACPProcess, _ json.RawMessage) (any, *RPCError) {
+					return map[string]any{
+						"protocolVersion": 1,
+						"agentInfo":       map[string]any{"name": "resume-only", "version": "1.0"},
+						"agentCapabilities": map[string]any{
+							"loadSession":         false,
+							"sessionCapabilities": map[string]any{"resume": map[string]any{}},
+						},
+					}, nil
+				}
+				proc.onSessionLoad = func(_ *fakeACPProcess, _ json.RawMessage) (any, *RPCError) {
+					loadCalled.Store(true)
+					return map[string]any{}, nil
+				}
+				proc.onSessionResume = func(_ *fakeACPProcess, _ json.RawMessage) (any, *RPCError) {
+					resumeCalled.Store(true)
+					return map[string]any{"sessionId": "hist-resume-only"}, nil
+				}
+				return
+			}
+			// idx == 1: advertises both load and resume, and both fail -> error wraps both.
+			proc.onInitialize = func(_ *fakeACPProcess, _ json.RawMessage) (any, *RPCError) {
+				return map[string]any{
+					"protocolVersion": 1,
+					"agentInfo":       map[string]any{"name": "both-fail", "version": "1.0"},
+					"agentCapabilities": map[string]any{
+						"loadSession":         true,
+						"sessionCapabilities": map[string]any{"resume": map[string]any{}},
+					},
+				}, nil
+			}
+			proc.onSessionLoad = func(_ *fakeACPProcess, _ json.RawMessage) (any, *RPCError) {
+				return nil, &RPCError{Code: -32001, Message: "load boom"}
+			}
+			proc.onSessionResume = func(_ *fakeACPProcess, _ json.RawMessage) (any, *RPCError) {
+				return nil, &RPCError{Code: -32002, Message: "resume boom"}
+			}
+		},
+	}
+
+	sup := NewSupervisor(factory, swapper, nil, nil)
+	defer sup.Close(ctx)
+
+	sum, err := sup.ResumeSession(ctx, "hist-resume-only", projDir)
+	if err != nil {
+		t.Fatalf("ResumeSession (resume-only): %v", err)
+	}
+	if sum.ConversationID != "hist-resume-only" {
+		t.Fatalf("ConversationID = %q, want hist-resume-only", sum.ConversationID)
+	}
+	if loadCalled.Load() || !resumeCalled.Load() {
+		t.Fatalf("expected loadCalled=false resumeCalled=true, got load=%v resume=%v", loadCalled.Load(), resumeCalled.Load())
+	}
+
+	_, err = sup.ResumeSession(ctx, "hist-both-fail", projDir)
+	if err == nil || !strings.Contains(err.Error(), "load boom") || !strings.Contains(err.Error(), "resume boom") {
+		t.Fatalf("expected wrapped load+resume error, got %v", err)
+	}
+}
+
+func TestReloadNonEmptyThreadSuppressesDuplicateSessionLoadReplay(t *testing.T) {
+	ctx := context.Background()
+	projDir := t.TempDir()
+	swapper := newFakeSwapper("acct1@example.com")
+	events := newEventCollector()
+
+	factory := &fakeFactory{
+		swapper: swapper,
+		setup: func(idx int, proc *fakeACPProcess) {
+			proc.onSessionLoad = func(p *fakeACPProcess, _ json.RawMessage) (any, *RPCError) {
+				_ = p.SendNotification("session/update", map[string]any{
+					"sessionId": "hist-nonempty",
+					"update": map[string]any{
+						"sessionUpdate": "user_message_chunk",
+						"content":       map[string]any{"type": "text", "text": "Initial historical prompt"},
+					},
+				})
+				_ = p.SendNotification("session/update", map[string]any{
+					"sessionId": "hist-nonempty",
+					"update": map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": "Initial historical reply"},
+					},
+				})
+				return map[string]any{}, nil
+			}
+		},
+	}
+
+	sup := NewSupervisor(factory, swapper, nil, events.Sink)
+	defer sup.Close(ctx)
+
+	sum, err := sup.ResumeSession(ctx, "hist-nonempty", projDir)
+	if err != nil {
+		t.Fatalf("initial ResumeSession: %v", err)
+	}
+	before := sup.ReplayEvents(sum.ThreadID, 0)
+	if len(before) != 3 {
+		t.Fatalf("expected 3 captured events on cold resume, got %d", len(before))
+	}
+
+	// Kill worker 0 and re-resume: t.ring already has events (>0), so replay from worker 1 must be suppressed.
+	tState, _ := sup.getThread(sum.ThreadID)
+	tState.mu.Lock()
+	doneCh := tState.worker.doneCh
+	tState.mu.Unlock()
+	_ = factory.Workers()[0].Close()
+	<-doneCh
+
+	if _, err := sup.ResumeSession(ctx, "hist-nonempty", projDir); err != nil {
+		t.Fatalf("re-ResumeSession: %v", err)
+	}
+	after := sup.ReplayEvents(sum.ThreadID, 0)
+	if len(after) != len(before) {
+		t.Fatalf("reloading non-empty ring duplicated events: got %d, want %d", len(after), len(before))
+	}
+}
+
+func TestResumeSessionRecordsConfigOptionsWithoutRacingReplayAndExtractsNestedContent(t *testing.T) {
+	ctx := context.Background()
+	projDir := t.TempDir()
+	swapper := newFakeSwapper("acct1@example.com")
+	events := newEventCollector()
+
+	factory := &fakeFactory{
+		swapper: swapper,
+		setup: func(_ int, proc *fakeACPProcess) {
+			proc.onSessionLoad = func(p *fakeACPProcess, _ json.RawMessage) (any, *RPCError) {
+				_ = p.SendNotification("session/update", map[string]any{
+					"sessionId": "hist-cfg-race",
+					"update": map[string]any{
+						"sessionUpdate": "user_message_chunk",
+						"content":       map[string]any{"type": "text", "text": "Read main.go"},
+					},
+				})
+				_ = p.SendNotification("session/update", map[string]any{
+					"sessionId": "hist-cfg-race",
+					"update": map[string]any{
+						"sessionUpdate": "tool_call",
+						"toolCallId":    "tc-nested-1",
+						"title":         "Read main.go",
+						"kind":          "read",
+						"status":        "completed",
+						"content": []map[string]any{
+							{
+								"type": "content",
+								"content": map[string]any{
+									"type": "text",
+									"text": "package main",
+								},
+							},
+						},
+					},
+				})
+				_ = p.SendNotification("session/update", map[string]any{
+					"sessionId": "hist-cfg-race",
+					"update": map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": "Done reading"},
+					},
+				})
+				return map[string]any{
+					"sessionId": "hist-cfg-race",
+					"configOptions": []map[string]any{
+						{
+							"id":           "model",
+							"name":         "Model",
+							"category":     "model",
+							"currentValue": "gemini-2.5-pro",
+						},
+					},
+				}, nil
+			}
+		},
+	}
+
+	sup := NewSupervisor(factory, swapper, nil, events.Sink)
+	defer sup.Close(ctx)
+
+	sum, err := sup.ResumeSession(ctx, "hist-cfg-race", projDir)
+	if err != nil {
+		t.Fatalf("ResumeSession: %v", err)
+	}
+
+	// Cold historical resume must NOT emit live config_options ahead of client replay(0).
+	if live := events.Snapshot(); len(live) != 0 {
+		t.Fatalf("expected 0 live sink events during cold historical resume, got %d (%+v)", len(live), live)
+	}
+
+	replayed := sup.ReplayEvents(sum.ThreadID, 0)
+	if len(replayed) != 6 {
+		t.Fatalf("expected 6 replayed events (user, tool_call, tool_result, text, turn_done, config_options), got %d", len(replayed))
+	}
+	if replayed[0].Kind != EventUserMessage || replayed[1].Kind != EventToolCall ||
+		replayed[2].Kind != EventToolResult || replayed[3].Kind != EventTextDelta ||
+		replayed[4].Kind != EventTurnDone || replayed[5].Kind != EventConfigOptions {
+		t.Fatalf("unexpected replay order: %s, %s, %s, %s, %s, %s",
+			replayed[0].Kind, replayed[1].Kind, replayed[2].Kind,
+			replayed[3].Kind, replayed[4].Kind, replayed[5].Kind)
+	}
+	if !strings.Contains(string(replayed[2].Payload), "package main") {
+		t.Fatalf("expected nested content text in historical tool_result payload, got %s", string(replayed[2].Payload))
 	}
 }

@@ -21,8 +21,10 @@ import (
 )
 
 const (
-	defaultMaxTitleRunes = 80
-	activeWindow        = 2 * time.Minute
+	defaultMaxTitleRunes        = 80
+	activeWindow                = 2 * time.Minute
+	maxInitialTranscriptBytes   = 4 * 1024 * 1024
+	maxInitialTranscriptEntries = 400
 )
 
 // DesktopConversation summarizes one local Antigravity desktop conversation.
@@ -383,18 +385,17 @@ func (w *Watcher) ListConversations(limit int) ([]DesktopConversation, error) {
 		return candidates[i].id < candidates[j].id
 	})
 
-	if limit > 0 && len(candidates) > limit {
-		candidates = candidates[:limit]
-	}
-
 	now := time.Now().UTC()
 	out := make([]DesktopConversation, 0, len(candidates))
 	for _, cand := range candidates {
 		conv, err := inspectConversationFile(cand.id, cand.path, cand.modTime, now)
-		if err != nil {
+		if err != nil || conv.StepCount == 0 {
 			continue
 		}
 		out = append(out, conv)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
 	}
 	return out, nil
 }
@@ -413,7 +414,13 @@ func (w *Watcher) ReadTranscript(convID string, afterStep int) ([]TranscriptEntr
 	}
 	defer f.Close()
 
+	type sizedEntry struct {
+		entry TranscriptEntry
+		bytes int
+	}
+
 	entries := make([]TranscriptEntry, 0)
+	var tail []sizedEntry
 	reader := bufio.NewReaderSize(f, 64*1024)
 	for {
 		line, readErr := reader.ReadBytes('\n')
@@ -422,7 +429,18 @@ func (w *Watcher) ReadTranscript(convID string, afterStep int) ([]TranscriptEntr
 			var entry TranscriptEntry
 			if err := json.Unmarshal(trimmed, &entry); err == nil {
 				if entry.StepIndex > afterStep {
-					entries = append(entries, entry)
+					if afterStep < 0 {
+						sz := len(trimmed) + 1
+						if encoded, mErr := json.Marshal(entry); mErr == nil {
+							sz = len(encoded) + 1
+						}
+						tail = append(tail, sizedEntry{entry: entry, bytes: sz})
+						if len(tail) > maxInitialTranscriptEntries {
+							tail = tail[len(tail)-maxInitialTranscriptEntries:]
+						}
+					} else {
+						entries = append(entries, entry)
+					}
 				}
 			}
 		}
@@ -431,6 +449,22 @@ func (w *Watcher) ReadTranscript(convID string, afterStep int) ([]TranscriptEntr
 				break
 			}
 			return nil, fmt.Errorf("desktop: read transcript: %w", readErr)
+		}
+	}
+
+	if afterStep < 0 {
+		totalBytes := 2 // surrounding JSON array brackets []
+		startIdx := len(tail)
+		for i := len(tail) - 1; i >= 0; i-- {
+			if startIdx < len(tail) && totalBytes+tail[i].bytes > maxInitialTranscriptBytes {
+				break
+			}
+			totalBytes += tail[i].bytes
+			startIdx = i
+		}
+		entries = make([]TranscriptEntry, 0, len(tail)-startIdx)
+		for i := startIdx; i < len(tail); i++ {
+			entries = append(entries, tail[i].entry)
 		}
 	}
 	return entries, nil

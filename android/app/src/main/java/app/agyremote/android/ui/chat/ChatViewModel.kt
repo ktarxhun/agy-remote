@@ -237,12 +237,14 @@ data class ChatUiState(
     val slashCommands: List<SlashCommandUi> = emptyList(),
     val workspaceFileResults: List<String> = emptyList(),
     val isSearchingFiles: Boolean = false,
+    val isLoadingSession: Boolean = false,
     val errorMessage: String? = null,
 )
 
 private data class ThreadRuntimeState(
     val timeline: List<TimelineItem> = emptyList(),
     val isStreaming: Boolean = false,
+    val isLoading: Boolean = false,
     val pendingPermission: PendingPermissionUi? = null,
     val pendingQuestion: PendingQuestionUi? = null,
     val pendingSwapConfirm: PendingSwapConfirmUi? = null,
@@ -252,6 +254,7 @@ private data class ThreadRuntimeState(
     val selectedMode: String = "",
     val slashCommands: List<SlashCommandUi> = emptyList(),
     val lastEventId: Long = 0L,
+    val appliedEventIds: Set<Long> = emptySet(),
     val replayed: Boolean = false,
     val resumed: Boolean = false,
 )
@@ -318,11 +321,17 @@ class ChatViewModel(
     }
 
     private suspend fun refreshWorkspaceInternal() {
-        transport.rpc(RpcMethod.SESSIONS_LIST).onSuccess { elem ->
-            runCatching { json.decodeFromJsonElement(SessionsListResult.serializer(), elem) }.getOrNull()?.let { res ->
-                applySessionsList(res.sessions)
+        transport.rpc(RpcMethod.SESSIONS_LIST)
+            .onSuccess { elem ->
+                runCatching { json.decodeFromJsonElement(SessionsListResult.serializer(), elem) }
+                    .onSuccess { res -> applySessionsList(res.sessions) }
+                    .onFailure { err ->
+                        reportError("Oturum listesi okunamadı: ${err.message ?: "biçim hatası"}")
+                    }
             }
-        }
+            .onFailure { err ->
+                reportError("Oturumlar listelenemedi: ${err.message ?: "bilinmeyen hata"}")
+            }
         transport.rpc(RpcMethod.WORKSPACE_PROJECTS).onSuccess { elem ->
             runCatching { json.decodeFromJsonElement(WorkspaceProjectsResult.serializer(), elem) }.getOrNull()?.let { res ->
                 _uiState.update { it.copy(projects = res.projects) }
@@ -342,9 +351,6 @@ class ChatViewModel(
     }
 
     private fun applySessionsList(sessions: List<SessionSummary>) {
-        sessions.forEach { s ->
-            transport.trackThread(s.threadId, threadStates[s.threadId]?.lastEventId ?: 0L)
-        }
         val currentActiveId = _uiState.value.activeThread?.threadId
         val nextActive = sessions.firstOrNull { it.threadId == currentActiveId } ?: sessions.firstOrNull()
         _uiState.update { state ->
@@ -406,86 +412,141 @@ class ChatViewModel(
 
     fun selectSession(threadId: String) {
         val target = _uiState.value.sessions.firstOrNull { it.threadId == threadId } ?: return
-        _uiState.update { it.copy(activeThread = target) }
+        _uiState.update { it.copy(activeThread = target, errorMessage = null) }
         publishActiveThreadSnapshot()
         syncActiveProjectAndDiffCounts()
 
         val rt = threadStates.getOrPut(threadId) { ThreadRuntimeState() }
-        if (!rt.replayed && rt.timeline.isEmpty()) {
+        if (rt.isLoading) return
+
+        if (rt.timeline.isEmpty() && (!rt.replayed || !rt.resumed)) {
+            updateThreadRuntime(threadId) { it.copy(isLoading = true) }
+            publishActiveThreadSnapshot()
+
             viewModelScope.launch {
-                val replayParams = ReplayParams(threadId = threadId, afterEventId = rt.lastEventId)
-                val replayResult = transport.rpc(RpcMethod.REPLAY, json.encodeToJsonElement(replayParams))
-                val replayedEvents = replayResult.getOrNull()?.let { elem ->
-                    runCatching {
-                        json.decodeFromJsonElement(ReplayResult.serializer(), elem)
-                    }.getOrNull()?.events
-                }.orEmpty()
+                var effectiveThreadId = threadId
+                try {
+                    if (!rt.replayed) {
+                        val replayParams = ReplayParams(threadId = threadId, afterEventId = rt.lastEventId)
+                        val replayResult = transport.rpc(RpcMethod.REPLAY, json.encodeToJsonElement(replayParams))
+                        if (replayResult.isSuccess) {
+                            val replayedEvents = replayResult.getOrNull()?.let { elem ->
+                                runCatching {
+                                    json.decodeFromJsonElement(ReplayResult.serializer(), elem)
+                                }.getOrNull()?.events
+                            }.orEmpty()
+                            replayedEvents.forEach { applyAcpEvent(it) }
+                            if (replayedEvents.isNotEmpty() || target.conversationId.isBlank()) {
+                                updateThreadRuntime(threadId) { it.copy(replayed = true) }
+                            }
+                        } else if (target.conversationId.isBlank()) {
+                            reportError(
+                                "Oturum geçmişi yüklenemedi: ${replayResult.exceptionOrNull()?.message ?: "bilinmeyen hata"}"
+                            )
+                        }
+                    }
 
-                updateThreadRuntime(threadId) { it.copy(replayed = true) }
-                replayedEvents.forEach { applyAcpEvent(it) }
-
-                val currentRt = threadStates[threadId]
-                val needsResume = target.conversationId.isNotBlank() &&
-                    currentRt?.resumed != true &&
-                    (replayResult.isFailure || replayedEvents.isEmpty())
-                if (needsResume) {
-                    resumeHistoricalSession(target)
+                    val currentRt = threadStates[threadId]
+                    val needsResume = target.conversationId.isNotBlank() &&
+                        currentRt?.resumed != true &&
+                        currentRt?.timeline.isNullOrEmpty()
+                    if (needsResume) {
+                        effectiveThreadId = resumeHistoricalSession(target)
+                    }
+                    refreshActiveGitStatus()
+                } finally {
+                    updateThreadRuntime(effectiveThreadId) { it.copy(isLoading = false) }
+                    if (effectiveThreadId != threadId && threadStates.containsKey(threadId)) {
+                        updateThreadRuntime(threadId) { it.copy(isLoading = false) }
+                    }
+                    publishActiveThreadSnapshot()
                 }
-                refreshActiveGitStatus()
-            }
-        } else if (target.conversationId.isNotBlank() && !rt.resumed && rt.timeline.isEmpty()) {
-            viewModelScope.launch {
-                resumeHistoricalSession(target)
-                refreshActiveGitStatus()
             }
         } else {
             viewModelScope.launch { refreshActiveGitStatus() }
         }
     }
 
-    private suspend fun resumeHistoricalSession(target: SessionSummary) {
+    private suspend fun resumeHistoricalSession(target: SessionSummary): String {
         val params = SessionResumeParams(
             conversationId = target.conversationId,
             projectPath = target.projectPath,
         )
+        var resolvedThreadId = target.threadId
         transport.rpc(RpcMethod.SESSIONS_RESUME, json.encodeToJsonElement(params))
             .onSuccess { elem ->
                 val resumed = runCatching {
                     json.decodeFromJsonElement(SessionResult.serializer(), elem).session
                 }.getOrNull()
-                if (resumed != null) {
-                    val oldId = target.threadId
-                    val newId = resumed.threadId
-                    if (oldId != newId) {
-                        val oldRt = threadStates.remove(oldId) ?: ThreadRuntimeState()
-                        threadStates[newId] = oldRt.copy(replayed = true, resumed = true)
-                    } else {
-                        updateThreadRuntime(newId) { it.copy(replayed = true, resumed = true) }
-                    }
-                    transport.trackThread(newId, threadStates[newId]?.lastEventId ?: 0L)
-                    _uiState.update { cur ->
-                        val replaced = cur.sessions.map { s ->
-                            if (s.threadId == oldId || s.conversationId == target.conversationId) resumed else s
-                        }
-                        val nextActive = if (
-                            cur.activeThread?.threadId == oldId ||
-                            cur.activeThread?.conversationId == target.conversationId
-                        ) {
-                            resumed
-                        } else {
-                            cur.activeThread
-                        }
-                        cur.copy(sessions = replaced, activeThread = nextActive)
-                    }
-                    publishActiveThreadSnapshot()
-                    syncActiveProjectAndDiffCounts()
-                } else {
-                    updateThreadRuntime(target.threadId) { it.copy(replayed = true, resumed = true) }
+                if (resumed == null) {
+                    reportError("Eski sohbet açılamadı: geçersiz sunucu yanıtı")
+                    return@onSuccess
                 }
+
+                val oldId = target.threadId
+                val newId = resumed.threadId
+                resolvedThreadId = newId
+
+                if (oldId != newId) {
+                    val oldRt = threadStates.remove(oldId) ?: ThreadRuntimeState()
+                    threadStates[newId] = oldRt.copy(isLoading = true)
+                } else {
+                    updateThreadRuntime(newId) { it.copy(isLoading = true) }
+                }
+
+                _uiState.update { cur ->
+                    val replaced = cur.sessions.map { s ->
+                        if (s.threadId == oldId || s.conversationId == target.conversationId) resumed else s
+                    }
+                    val nextActive = if (
+                        cur.activeThread?.threadId == oldId ||
+                        cur.activeThread?.conversationId == target.conversationId
+                    ) {
+                        resumed
+                    } else {
+                        cur.activeThread
+                    }
+                    cur.copy(sessions = replaced, activeThread = nextActive)
+                }
+
+                transport.trackThread(newId, 0L)
+
+                val replayParams = ReplayParams(threadId = newId, afterEventId = 0L)
+                transport.rpc(RpcMethod.REPLAY, json.encodeToJsonElement(replayParams))
+                    .onSuccess { replayElem ->
+                        val events = runCatching {
+                            json.decodeFromJsonElement(ReplayResult.serializer(), replayElem).events
+                        }.getOrNull().orEmpty()
+                        events.forEach { ev ->
+                            val normalized = if (ev.threadId.isBlank() || (oldId != newId && ev.threadId == oldId)) {
+                                ev.copy(threadId = newId)
+                            } else {
+                                ev
+                            }
+                            applyAcpEvent(normalized, allowOutOfOrderBackfill = true)
+                        }
+                        val maxEventId = maxOf(
+                            threadStates[newId]?.lastEventId ?: 0L,
+                            events.maxOfOrNull { it.eventId } ?: 0L
+                        )
+                        updateThreadRuntime(newId) {
+                            it.copy(lastEventId = maxEventId, replayed = true, resumed = true)
+                        }
+                        transport.trackThread(newId, maxEventId)
+                    }
+                    .onFailure { err ->
+                        updateThreadRuntime(newId) { it.copy(replayed = false, resumed = true) }
+                        reportError("Eski sohbet geçmişi yüklenemedi: ${err.message ?: "bilinmeyen hata"}")
+                    }
+
+                publishActiveThreadSnapshot()
+                syncActiveProjectAndDiffCounts()
             }
             .onFailure { err ->
-                reportError(err.message ?: "Oturum devam ettirilemedi")
+                updateThreadRuntime(target.threadId) { it.copy(replayed = false, resumed = false) }
+                reportError("Eski sohbet açılamadı: ${err.message ?: "bilinmeyen hata"}")
             }
+        return resolvedThreadId
     }
 
     fun renameSession(threadId: String, newTitle: String) {
@@ -873,21 +934,53 @@ class ChatViewModel(
         }
     }
 
-    private fun applyAcpEvent(ev: SessionEvent) {
+    private fun applyAcpEvent(ev: SessionEvent, allowOutOfOrderBackfill: Boolean = false) {
         val threadId = ev.threadId
         if (threadId.isBlank()) return
 
         val existing = threadStates[threadId]
-        if (existing != null && ev.eventId > 0L && ev.eventId <= existing.lastEventId) {
-            return
+        if (existing != null && ev.eventId > 0L) {
+            if (ev.eventId in existing.appliedEventIds) {
+                return
+            }
+            if (!allowOutOfOrderBackfill && ev.eventId <= existing.lastEventId) {
+                return
+            }
         }
         updateThreadRuntime(threadId) {
-            it.copy(lastEventId = maxOf(it.lastEventId, ev.eventId))
+            val nextApplied = if (ev.eventId > 0L) it.appliedEventIds + ev.eventId else it.appliedEventIds
+            it.copy(
+                lastEventId = maxOf(it.lastEventId, ev.eventId),
+                appliedEventIds = nextApplied,
+            )
         }
         transport.trackThread(threadId, maxOf(existing?.lastEventId ?: 0L, ev.eventId))
 
         val now = clockMs()
         when (ev.kind) {
+            AcpEventKind.USER_MESSAGE -> {
+                val obj = runCatching { ev.payload.jsonObject }.getOrNull()
+                val text = obj?.get("text")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                    ?: obj?.get("delta")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                    ?: extractDeltaText(ev.payload).takeIf { it.isNotBlank() }
+                if (!text.isNullOrBlank()) {
+                    val tsMs = runCatching { java.time.Instant.parse(ev.timestamp).toEpochMilli() }.getOrDefault(now)
+                    updateThreadRuntime(threadId) { rt ->
+                        val finalized = finalizeStreamingItems(rt.timeline, now)
+                        val baseId = if (ev.eventId > 0L) "user-${ev.eventId}" else nextItemId("user")
+                        val itemId = if (finalized.any { it.id == baseId }) nextItemId("user") else baseId
+                        rt.copy(
+                            timeline = finalized + TimelineItem.UserMessage(
+                                id = itemId,
+                                text = text,
+                                timestampMs = tsMs,
+                            ),
+                            isStreaming = false,
+                        )
+                    }
+                }
+            }
+
             AcpEventKind.THOUGHT_DELTA -> {
                 val delta = extractDeltaText(ev.payload)
                 if (delta.isNotEmpty()) {
@@ -1337,6 +1430,7 @@ class ChatViewModel(
             state.copy(
                 timelineItems = rt.timeline,
                 isStreaming = rt.isStreaming,
+                isLoadingSession = rt.isLoading,
                 pendingPermission = rt.pendingPermission,
                 pendingQuestion = rt.pendingQuestion,
                 pendingSwapConfirm = rt.pendingSwapConfirm,
@@ -1422,7 +1516,11 @@ class ChatViewModel(
                 } else {
                     item
                 }
-                is TimelineItem.ToolCall -> if (item.status == "running" || item.status == "pending") {
+                is TimelineItem.ToolCall -> if (
+                    item.status == "running" ||
+                    item.status == "pending" ||
+                    item.status == "in_progress"
+                ) {
                     item.copy(status = "completed", durationMs = item.durationMs ?: (nowMs - item.startedAtMs).coerceAtLeast(0L))
                 } else {
                     item

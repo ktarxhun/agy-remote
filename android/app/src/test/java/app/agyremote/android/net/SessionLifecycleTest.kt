@@ -3,6 +3,8 @@ package app.agyremote.android.net
 import android.content.Context
 import android.content.ContextWrapper
 import app.agyremote.android.auth.ActiveClientSession
+import app.agyremote.android.auth.CookieMissingException
+import app.agyremote.android.auth.CookieRejectedException
 import app.agyremote.android.auth.HandshakeVerificationException
 import app.agyremote.android.auth.PairingClient
 import app.agyremote.android.auth.PairingQrPayload
@@ -29,6 +31,8 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
@@ -90,6 +94,7 @@ class SessionLifecycleTest {
         private var serverPub: ByteArray? = null
         private var deviceId: String? = null
         private var host: String? = null
+        private var sessionCookie: ByteArray? = null
 
         override fun storePairingIdentity(
             cStaticPriv: ByteArray,
@@ -116,12 +121,26 @@ class SessionLifecycleTest {
         }
 
         override fun isPaired(): Boolean = loadPairedIdentity() != null
+
+        override fun storeSessionCookie(cookie: ByteArray) {
+            sessionCookie?.fill(0)
+            sessionCookie = cookie.copyOf()
+        }
+
+        override fun loadSessionCookie(): ByteArray? = sessionCookie?.copyOf()
+
+        override fun clearSessionCookie() {
+            sessionCookie?.fill(0)
+            sessionCookie = null
+        }
+
         override fun wipeAll() {
             cStaticPriv?.fill(0)
             cStaticPriv = null
             serverPub = null
             deviceId = null
             host = null
+            clearSessionCookie()
         }
     }
 
@@ -1196,6 +1215,372 @@ class SessionLifecycleTest {
 
         assertTrue("old socket received cipher mismatch: $oldSocketErrors", oldSocketErrors.isEmpty())
         assertTrue("new socket received cipher mismatch: $newSocketErrors", newSocketErrors.isEmpty())
+    }
+
+    @Test
+    fun passkeyLoginStoresSessionCookieInVault() = runBlocking {
+        val serverStaticKP = E2eeEngine.generateKeyPair()
+        val clientStaticKP = E2eeEngine.generateKeyPair()
+        val deviceId = "dev-cookie-save-1"
+        val hostUrl = server.url("/").toString().trimEnd('/')
+        val vault = FakeIdentityVault().apply {
+            storePairingIdentity(clientStaticKP.privateKey, serverStaticKP.publicKey, deviceId, hostUrl)
+        }
+        val passkeyAuth = FakePasskeyAuthenticator()
+        val pairingClient = PairingClient(http, vault, passkeyAuth) { it }
+
+        val rawCookie = ByteArray(32) { (it + 7).toByte() }
+        val cookieB64 = b64Enc.encodeToString(rawCookie)
+        var hsCipher: FrameCipher? = null
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path) {
+                    "/api/v1/auth/begin" -> {
+                        val reqObj = json.parseToJsonElement(request.body.readUtf8()).jsonObject
+                        val cEphPub = b64Dec.decode(reqObj.getValue("c_eph").jsonPrimitive.content)
+                        val sEphKP = E2eeEngine.generateKeyPair()
+                        val challenge = ByteArray(32) { 0x1A }
+                        val serverDerived = deriveServerSessionKeys(
+                            sStaticPriv = serverStaticKP.privateKey,
+                            sEphPriv = sEphKP.privateKey,
+                            cStaticPub = clientStaticKP.publicKey,
+                            cEphPub = cEphPub,
+                            challenge = challenge
+                        )
+                        hsCipher = FrameCipher(
+                            sid = "hs-cookie-save",
+                            sendKey = serverDerived.serverToClient,
+                            recvKey = serverDerived.clientToServer,
+                            sendDir = FrameCipher.DIR_S2C,
+                            recvDir = FrameCipher.DIR_C2S
+                        )
+                        val tag = E2eeEngine.computeHandshakeTag(
+                            tagKey = serverDerived.tagKey,
+                            deviceId = deviceId,
+                            cEphPub = cEphPub,
+                            sEphPub = sEphKP.publicKey,
+                            challenge = challenge
+                        )
+                        MockResponse().setResponseCode(200).setBody(
+                            buildJsonObject {
+                                put("handshake_id", "hs-cookie-save")
+                                put("s_eph", b64Enc.encodeToString(sEphKP.publicKey))
+                                put("webauthn_options", buildJsonObject {
+                                    put("challenge", b64Enc.encodeToString(challenge))
+                                })
+                                put("handshake_tag", b64Enc.encodeToString(tag))
+                            }.toString()
+                        )
+                    }
+                    "/api/v1/auth/finish" -> {
+                        val reqObj = json.parseToJsonElement(request.body.readUtf8()).jsonObject
+                        hsCipher!!.decryptWithSeq(0L, b64Dec.decode(reqObj.getValue("frame").jsonPrimitive.content))
+                        val respPlain = buildJsonObject {
+                            put("sid", "sid-cookie-save")
+                            put("resume_token", "rt-cookie-save")
+                            put("expires_at", Instant.now().plusSeconds(3600).toString())
+                            put("session_cookie", cookieB64)
+                            put("cookie_expires_at", Instant.now().plusSeconds(86400).toString())
+                        }.toString().encodeToByteArray()
+                        val respFrame = hsCipher!!.encryptWithSeq(0L, respPlain)
+                        MockResponse().setResponseCode(200).setBody(
+                            buildJsonObject { put("frame", b64Enc.encodeToString(respFrame)) }.toString()
+                        )
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        assertFalse(pairingClient.hasSavedSessionCookie())
+        val session = pairingClient.login(dummyContext).getOrThrow()
+        assertEquals("sid-cookie-save", session.sid)
+        assertTrue(pairingClient.hasSavedSessionCookie())
+        assertTrue(rawCookie.contentEquals(vault.loadSessionCookie()))
+        session.wipe()
+    }
+
+    @Test
+    fun loginWithCookiePerforms3DhAndReturnsActiveSession() = runBlocking {
+        val serverStaticKP = E2eeEngine.generateKeyPair()
+        val clientStaticKP = E2eeEngine.generateKeyPair()
+        val deviceId = "dev-cookie-login-1"
+        val hostUrl = server.url("/").toString().trimEnd('/')
+        val savedCookie = ByteArray(32) { (it + 33).toByte() }
+        val vault = FakeIdentityVault().apply {
+            storePairingIdentity(clientStaticKP.privateKey, serverStaticKP.publicKey, deviceId, hostUrl)
+            storeSessionCookie(savedCookie)
+        }
+        val passkeyAuth = FakePasskeyAuthenticator()
+        val pairingClient = PairingClient(http, vault, passkeyAuth) { it }
+
+        var hsCipher: FrameCipher? = null
+        var receivedCookieB64: String? = null
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path) {
+                    "/api/v1/auth/cookie/begin" -> {
+                        val reqObj = json.parseToJsonElement(request.body.readUtf8()).jsonObject
+                        assertEquals(deviceId, reqObj.getValue("device_id").jsonPrimitive.content)
+                        val cEphPub = b64Dec.decode(reqObj.getValue("c_eph").jsonPrimitive.content)
+                        val sEphKP = E2eeEngine.generateKeyPair()
+                        val challenge = ByteArray(32) { 0x4B }
+                        val serverDerived = deriveServerSessionKeys(
+                            sStaticPriv = serverStaticKP.privateKey,
+                            sEphPriv = sEphKP.privateKey,
+                            cStaticPub = clientStaticKP.publicKey,
+                            cEphPub = cEphPub,
+                            challenge = challenge
+                        )
+                        hsCipher = FrameCipher(
+                            sid = "hs-cookie-1",
+                            sendKey = serverDerived.serverToClient,
+                            recvKey = serverDerived.clientToServer,
+                            sendDir = FrameCipher.DIR_S2C,
+                            recvDir = FrameCipher.DIR_C2S
+                        )
+                        val tag = E2eeEngine.computeHandshakeTag(
+                            tagKey = serverDerived.tagKey,
+                            deviceId = deviceId,
+                            cEphPub = cEphPub,
+                            sEphPub = sEphKP.publicKey,
+                            challenge = challenge
+                        )
+                        MockResponse().setResponseCode(200).setBody(
+                            buildJsonObject {
+                                put("handshake_id", "hs-cookie-1")
+                                put("s_eph", b64Enc.encodeToString(sEphKP.publicKey))
+                                put("challenge", b64Enc.encodeToString(challenge))
+                                put("handshake_tag", b64Enc.encodeToString(tag))
+                            }.toString()
+                        )
+                    }
+                    "/api/v1/auth/cookie/finish" -> {
+                        val reqObj = json.parseToJsonElement(request.body.readUtf8()).jsonObject
+                        assertEquals("hs-cookie-1", reqObj.getValue("handshake_id").jsonPrimitive.content)
+                        val pt = hsCipher!!.decryptWithSeq(0L, b64Dec.decode(reqObj.getValue("frame").jsonPrimitive.content))
+                        val ptObj = json.parseToJsonElement(pt.decodeToString()).jsonObject
+                        receivedCookieB64 = ptObj.getValue("session_cookie").jsonPrimitive.content
+
+                        val respPlain = buildJsonObject {
+                            put("sid", "sid-from-cookie")
+                            put("resume_token", "rt-from-cookie")
+                            put("expires_at", Instant.now().plusSeconds(3600).toString())
+                            put("cookie_expires_at", Instant.now().plusSeconds(86400).toString())
+                        }.toString().encodeToByteArray()
+                        val respFrame = hsCipher!!.encryptWithSeq(0L, respPlain)
+                        MockResponse().setResponseCode(200).setBody(
+                            buildJsonObject { put("frame", b64Enc.encodeToString(respFrame)) }.toString()
+                        )
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val session = pairingClient.loginWithCookie().getOrThrow()
+        assertEquals("sid-from-cookie", session.sid)
+        assertEquals("rt-from-cookie", session.resumeToken)
+        assertEquals(b64Enc.encodeToString(savedCookie), receivedCookieB64)
+        assertEquals(0, passkeyAuth.getPasskeyCalls)
+        session.wipe()
+    }
+
+    @Test
+    fun loginWithCookieRejectsTamperedHandshakeTag() = runBlocking {
+        val serverStaticKP = E2eeEngine.generateKeyPair()
+        val clientStaticKP = E2eeEngine.generateKeyPair()
+        val deviceId = "dev-cookie-tamper"
+        val hostUrl = server.url("/").toString().trimEnd('/')
+        val vault = FakeIdentityVault().apply {
+            storePairingIdentity(clientStaticKP.privateKey, serverStaticKP.publicKey, deviceId, hostUrl)
+            storeSessionCookie(ByteArray(32) { 0x19 })
+        }
+        val pairingClient = PairingClient(http, vault, FakePasskeyAuthenticator()) { it }
+        val sEphKP = E2eeEngine.generateKeyPair()
+
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                buildJsonObject {
+                    put("handshake_id", "hs-bad-tag")
+                    put("s_eph", b64Enc.encodeToString(sEphKP.publicKey))
+                    put("challenge", b64Enc.encodeToString(ByteArray(32) { 0x22 }))
+                    put("handshake_tag", b64Enc.encodeToString(ByteArray(32) { 0x7F }))
+                }.toString()
+            )
+        )
+
+        val result = pairingClient.loginWithCookie()
+        assertTrue(result.isFailure)
+        assertTrue(result.exceptionOrNull() is HandshakeVerificationException)
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun loginWithCookieClearsCookieOnHttp401AndFailsWithCookieRejected() = runBlocking {
+        val serverStaticKP = E2eeEngine.generateKeyPair()
+        val clientStaticKP = E2eeEngine.generateKeyPair()
+        val deviceId = "dev-cookie-401"
+        val hostUrl = server.url("/").toString().trimEnd('/')
+        val vault = FakeIdentityVault().apply {
+            storePairingIdentity(clientStaticKP.privateKey, serverStaticKP.publicKey, deviceId, hostUrl)
+            storeSessionCookie(ByteArray(32) { 0x55 })
+        }
+        val pairingClient = PairingClient(http, vault, FakePasskeyAuthenticator()) { it }
+
+        server.enqueue(MockResponse().setResponseCode(401).setBody("""{"error":"cookie expired"}"""))
+
+        val res = pairingClient.loginWithCookie()
+        assertTrue(res.isFailure)
+        assertTrue(res.exceptionOrNull() is CookieRejectedException)
+        assertNull(vault.loadSessionCookie())
+        assertFalse(pairingClient.hasSavedSessionCookie())
+
+        // Missing cookie after wipe -> CookieMissingException
+        val missingRes = pairingClient.loginWithCookie()
+        assertTrue(missingRes.isFailure)
+        assertTrue(missingRes.exceptionOrNull() is CookieMissingException)
+    }
+
+    @Test
+    fun logoutRevokeCookieFlagControlsLocalAndServerCookieRevocation() = runBlocking {
+        val serverStaticKP = E2eeEngine.generateKeyPair()
+        val clientStaticKP = E2eeEngine.generateKeyPair()
+        val deviceId = "dev-logout-cookie"
+        val hostUrl = server.url("/").toString().trimEnd('/')
+        val vault = FakeIdentityVault().apply {
+            storePairingIdentity(clientStaticKP.privateKey, serverStaticKP.publicKey, deviceId, hostUrl)
+            storeSessionCookie(ByteArray(32) { 0x66 })
+        }
+        val pairingClient = PairingClient(http, vault, FakePasskeyAuthenticator()) { it }
+
+        val revokeFlags = CopyOnWriteArrayList<Boolean?>()
+        val serverKeys = deriveServerSessionKeys(
+            sStaticPriv = serverStaticKP.privateKey,
+            sEphPriv = serverStaticKP.privateKey,
+            cStaticPub = clientStaticKP.publicKey,
+            cEphPub = clientStaticKP.publicKey,
+            challenge = ByteArray(32) { 0x11 }
+        )
+        val clientKeys1 = E2eeEngine.deriveClientSession(
+            cStaticPriv = clientStaticKP.privateKey,
+            cEphPriv = clientStaticKP.privateKey,
+            sStaticPub = serverStaticKP.publicKey,
+            sEphPub = serverStaticKP.publicKey,
+            challenge = ByteArray(32) { 0x11 }
+        )
+        val clientKeys2 = E2eeEngine.deriveClientSession(
+            cStaticPriv = clientStaticKP.privateKey,
+            cEphPriv = clientStaticKP.privateKey,
+            sStaticPub = serverStaticKP.publicKey,
+            sEphPub = serverStaticKP.publicKey,
+            challenge = ByteArray(32) { 0x11 }
+        )
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.path == "/api/v1/auth/logout") {
+                    val reqObj = json.parseToJsonElement(request.body.readUtf8()).jsonObject
+                    val sid = reqObj.getValue("sid").jsonPrimitive.content
+                    val frameBytes = b64Dec.decode(reqObj.getValue("frame").jsonPrimitive.content)
+                    val logoutKey = E2eeEngine.deriveSubkey(serverKeys.clientToServer, "agyremote-v1-logout:$sid")
+                    val logoutCipher = FrameCipher(
+                        sid = "logout:$sid",
+                        sendKey = ByteArray(32),
+                        recvKey = logoutKey,
+                        sendDir = FrameCipher.DIR_S2C,
+                        recvDir = FrameCipher.DIR_C2S
+                    )
+                    val pt = json.parseToJsonElement(logoutCipher.decryptWithSeq(0L, frameBytes).decodeToString()).jsonObject
+                    revokeFlags.add(pt["revoke_cookie"]?.jsonPrimitive?.booleanOrNull)
+                    return MockResponse().setResponseCode(200).setBody("""{"ok":true}""")
+                }
+                return MockResponse().setResponseCode(404)
+            }
+        }
+
+        val sessionPreserve = ActiveClientSession(
+            host = hostUrl,
+            deviceId = deviceId,
+            sid = "sid-preserve",
+            resumeToken = "rt-1",
+            expiresAt = Instant.now().plusSeconds(3600),
+            rootKeys = clientKeys1,
+            wsCipher = FrameCipher("sid-preserve", clientKeys1.clientToServer, clientKeys1.serverToClient)
+        )
+        pairingClient.logout(sessionPreserve, revokeCookie = false)
+        assertNotNull("revokeCookie=false must preserve local cookie", vault.loadSessionCookie())
+
+        val sessionRevoke = ActiveClientSession(
+            host = hostUrl,
+            deviceId = deviceId,
+            sid = "sid-revoke",
+            resumeToken = "rt-2",
+            expiresAt = Instant.now().plusSeconds(3600),
+            rootKeys = clientKeys2,
+            wsCipher = FrameCipher("sid-revoke", clientKeys2.clientToServer, clientKeys2.serverToClient)
+        )
+        pairingClient.logout(sessionRevoke, revokeCookie = true)
+        assertNull("revokeCookie=true must wipe local cookie", vault.loadSessionCookie())
+        assertEquals(listOf(false, true), revokeFlags.toList())
+    }
+
+    @Test
+    fun sessionControllerWithAutoLockOffDoesNotLockWhenBackgrounded() = runBlocking {
+        val dummyVault = FakeIdentityVault()
+        val pairingClient = PairingClient(http, dummyVault, FakePasskeyAuthenticator()) { it }
+        val serverKeys = E2eeEngine.generateKeyPair()
+        val clientKeys = E2eeEngine.generateKeyPair()
+        val derived = E2eeEngine.deriveClientSession(
+            cStaticPriv = clientKeys.privateKey,
+            cEphPriv = clientKeys.privateKey,
+            sStaticPub = serverKeys.publicKey,
+            sEphPub = serverKeys.publicKey,
+            challenge = ByteArray(32) { 0x77 }
+        )
+        val sid = "sid-autolock-off"
+        val session = ActiveClientSession(
+            host = server.url("/").toString().trimEnd('/'),
+            deviceId = "dev-autolock",
+            sid = sid,
+            resumeToken = "rt-autolock",
+            expiresAt = Instant.now().plusSeconds(3600),
+            rootKeys = derived,
+            wsCipher = FrameCipher(sid, derived.clientToServer, derived.serverToClient)
+        )
+        val wsClient = E2eeWebSocketClient(http, pairingClient, scope) { req, listener ->
+            object : WebSocket {
+                override fun request(): okhttp3.Request = req
+                override fun queueSize(): Long = 0L
+                override fun send(text: String): Boolean = false
+                override fun send(bytes: ByteString): Boolean = true
+                override fun close(code: Int, reason: String?): Boolean = true
+                override fun cancel() = Unit
+            }.also { ws ->
+                val resp = Response.Builder()
+                    .request(req)
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(101)
+                    .message("Switching Protocols")
+                    .build()
+                listener.onOpen(ws, resp)
+            }
+        }
+        val fg = FakeForegroundServiceController()
+        val controller = SessionController(pairingClient, wsClient, fg, scope)
+        assertEquals(SessionController.AUTO_LOCK_OFF, SessionController.DEFAULT_AUTO_LOCK_MINUTES)
+
+        controller.setAutoLockMinutes(SessionController.AUTO_LOCK_OFF)
+        controller.onLoginSuccess(session)
+        assertFalse(controller.uiLocked.value)
+
+        controller.onAppBackgrounded()
+        delay(100)
+        assertFalse("AUTO_LOCK_OFF must never lock on background", controller.uiLocked.value)
+
+        wsClient.disconnect()
     }
 
     private fun deriveServerSessionKeys(

@@ -194,3 +194,101 @@ func TestStoreUpdateDeviceCredentialRejectsDeleted(t *testing.T) {
 		t.Fatalf("expected 0 devices persisted after rejected update, got %d", len(reopened.ListDevices()))
 	}
 }
+
+func TestStoreSetAndClearDeviceCookiePersistence(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	st, err := Open(statePath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	kp, err := agycrypto.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair: %v", err)
+	}
+	dev := PairedDevice{
+		ID:             "dev-cookie",
+		Name:           "Cookie Device",
+		DevicePub:      kp.Public,
+		CredentialID:   []byte{1, 2, 3},
+		CredentialJSON: []byte(`{"id":"AQID"}`),
+		PairedAt:       time.Now().UTC().Truncate(time.Second),
+	}
+	if err := st.SaveDevice(dev); err != nil {
+		t.Fatalf("SaveDevice: %v", err)
+	}
+
+	// Reject non-32-byte hash and missing device.
+	if err := st.SetDeviceCookie("dev-cookie", []byte{1, 2, 3}, time.Now().Add(time.Hour)); err == nil {
+		t.Fatalf("expected error for non-32-byte cookie hash")
+	}
+	hash := make([]byte, 32)
+	for i := range hash {
+		hash[i] = byte(i + 1)
+	}
+	exp := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	if err := st.SetDeviceCookie("missing-dev", hash, exp); err != ErrDeviceNotFound {
+		t.Fatalf("expected ErrDeviceNotFound for missing device, got %v", err)
+	}
+
+	if err := st.SetDeviceCookie("dev-cookie", hash, exp); err != nil {
+		t.Fatalf("SetDeviceCookie: %v", err)
+	}
+
+	// Verify defensive cloning on input and output.
+	hash[0] = 0xff
+	got, ok := st.GetDevice("dev-cookie")
+	if !ok {
+		t.Fatalf("GetDevice missing")
+	}
+	if len(got.SessionCookieHash) != 32 || got.SessionCookieHash[0] != 1 {
+		t.Fatalf("cookie hash aliasing on write: got %v", got.SessionCookieHash)
+	}
+	got.SessionCookieHash[1] = 0xee
+	got2, _ := st.GetDevice("dev-cookie")
+	if got2.SessionCookieHash[1] != 2 {
+		t.Fatalf("cookie hash aliasing on read: got %v", got2.SessionCookieHash)
+	}
+	if !got2.SessionCookieExpiresAt.Equal(exp) {
+		t.Fatalf("SessionCookieExpiresAt = %v, want %v", got2.SessionCookieExpiresAt, exp)
+	}
+
+	// Reopen store and verify cookie fields survived.
+	reopened, err := Open(statePath)
+	if err != nil {
+		t.Fatalf("Open(reopen): %v", err)
+	}
+	persisted, ok := reopened.GetDevice("dev-cookie")
+	if !ok {
+		t.Fatalf("GetDevice after reopen missing")
+	}
+	if len(persisted.SessionCookieHash) != 32 || persisted.SessionCookieHash[0] != 1 || persisted.SessionCookieHash[31] != 32 {
+		t.Fatalf("persisted cookie hash mismatch: %v", persisted.SessionCookieHash)
+	}
+	if !persisted.SessionCookieExpiresAt.Equal(exp) {
+		t.Fatalf("persisted SessionCookieExpiresAt = %v, want %v", persisted.SessionCookieExpiresAt, exp)
+	}
+
+	// ClearDeviceCookie removes hash and expiry and persists across reopen.
+	if err := reopened.ClearDeviceCookie("missing-dev"); err != ErrDeviceNotFound {
+		t.Fatalf("ClearDeviceCookie(missing) = %v, want ErrDeviceNotFound", err)
+	}
+	if err := reopened.ClearDeviceCookie("dev-cookie"); err != nil {
+		t.Fatalf("ClearDeviceCookie: %v", err)
+	}
+	cleared, _ := reopened.GetDevice("dev-cookie")
+	if len(cleared.SessionCookieHash) != 0 || !cleared.SessionCookieExpiresAt.IsZero() {
+		t.Fatalf("expected cleared cookie fields, got hash=%v exp=%v", cleared.SessionCookieHash, cleared.SessionCookieExpiresAt)
+	}
+
+	reopened2, err := Open(statePath)
+	if err != nil {
+		t.Fatalf("Open(reopen2): %v", err)
+	}
+	persistedCleared, ok := reopened2.GetDevice("dev-cookie")
+	if !ok {
+		t.Fatalf("device missing after ClearDeviceCookie reopen")
+	}
+	if len(persistedCleared.SessionCookieHash) != 0 || !persistedCleared.SessionCookieExpiresAt.IsZero() {
+		t.Fatalf("expected cleared cookie after reopen, got hash=%v exp=%v", persistedCleared.SessionCookieHash, persistedCleared.SessionCookieExpiresAt)
+	}
+}

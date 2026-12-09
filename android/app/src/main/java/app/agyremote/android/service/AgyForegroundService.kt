@@ -59,7 +59,7 @@ class AgyForegroundService : Service() {
         when (outcome.action) {
             StartAction.DISCONNECT -> {
                 serviceScope.launch {
-                    SessionRuntime.controller?.disconnectAndLock()
+                    SessionRuntime.controller?.disconnectAndLock(revokeCookie = false)
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                 }
@@ -105,14 +105,14 @@ class AgyForegroundService : Service() {
                 while (isActive) {
                     val sess = controller.wsClient.currentSession ?: controller.activeSession.value
                     if (sess == null || sess.isExpired()) {
-                        controller.disconnectAndLock()
+                        controller.disconnectAndLock(revokeCookie = false)
                         stopForeground(STOP_FOREGROUND_REMOVE)
                         stopSelf()
                         return@launch
                     }
                     val remainingMs = Duration.between(Instant.now(), sess.expiresAt).toMillis()
                     if (remainingMs <= 0L) {
-                        controller.disconnectAndLock()
+                        controller.disconnectAndLock(revokeCookie = false)
                         stopForeground(STOP_FOREGROUND_REMOVE)
                         stopSelf()
                         return@launch

@@ -45,6 +45,9 @@ interface IdentityVault {
     fun loadHost(): String?
     fun loadPairedIdentity(): PairedIdentity?
     fun isPaired(): Boolean
+    fun storeSessionCookie(cookie: ByteArray)
+    fun loadSessionCookie(): ByteArray?
+    fun clearSessionCookie()
     fun wipeAll()
 }
 
@@ -64,14 +67,11 @@ class KeyStoreVault(context: Context) : IdentityVault {
         require(deviceId.isNotBlank()) { "deviceId must not be blank" }
         require(host.isNotBlank()) { "host must not be blank" }
 
-        val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateMasterKey())
-        val encryptedPriv = cipher.doFinal(cStaticPriv)
-        val iv = cipher.iv
+        val (encryptedPrivB64, ivB64) = encryptWithMasterKey(cStaticPriv)
 
         prefs.edit()
-            .putString(KEY_CLIENT_PRIV_CT, encoder.encodeToString(encryptedPriv))
-            .putString(KEY_CLIENT_PRIV_IV, encoder.encodeToString(iv))
+            .putString(KEY_CLIENT_PRIV_CT, encryptedPrivB64)
+            .putString(KEY_CLIENT_PRIV_IV, ivB64)
             .putString(KEY_SERVER_PUB, encoder.encodeToString(serverPub))
             .putString(KEY_DEVICE_ID, deviceId)
             .putString(KEY_HOST, host)
@@ -79,15 +79,27 @@ class KeyStoreVault(context: Context) : IdentityVault {
     }
 
     override fun loadClientStaticPrivateKey(): ByteArray? {
-        val ctB64 = prefs.getString(KEY_CLIENT_PRIV_CT, null) ?: return null
-        val ivB64 = prefs.getString(KEY_CLIENT_PRIV_IV, null) ?: return null
-        val key = loadExistingMasterKey() ?: return null
+        return decryptWithMasterKey(KEY_CLIENT_PRIV_CT, KEY_CLIENT_PRIV_IV)
+    }
 
-        val ciphertext = decoder.decode(ctB64)
-        val iv = decoder.decode(ivB64)
-        val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
-        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
-        return cipher.doFinal(ciphertext)
+    override fun storeSessionCookie(cookie: ByteArray) {
+        require(cookie.isNotEmpty()) { "cookie must not be empty" }
+        val (ctB64, ivB64) = encryptWithMasterKey(cookie)
+        prefs.edit()
+            .putString(KEY_SESSION_COOKIE_CT, ctB64)
+            .putString(KEY_SESSION_COOKIE_IV, ivB64)
+            .commit()
+    }
+
+    override fun loadSessionCookie(): ByteArray? {
+        return decryptWithMasterKey(KEY_SESSION_COOKIE_CT, KEY_SESSION_COOKIE_IV)
+    }
+
+    override fun clearSessionCookie() {
+        prefs.edit()
+            .remove(KEY_SESSION_COOKIE_CT)
+            .remove(KEY_SESSION_COOKIE_IV)
+            .commit()
     }
 
     override fun loadServerPublicKey(): ByteArray? {
@@ -110,11 +122,34 @@ class KeyStoreVault(context: Context) : IdentityVault {
     override fun isPaired(): Boolean = loadPairedIdentity() != null
 
     override fun wipeAll() {
-        prefs.edit().clear().commit()
+        prefs.edit()
+            .remove(KEY_SESSION_COOKIE_CT)
+            .remove(KEY_SESSION_COOKIE_IV)
+            .clear()
+            .commit()
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         if (keyStore.containsAlias(MASTER_KEY_ALIAS)) {
             keyStore.deleteEntry(MASTER_KEY_ALIAS)
         }
+    }
+
+    private fun encryptWithMasterKey(plaintext: ByteArray): Pair<String, String> {
+        val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateMasterKey())
+        val ciphertext = cipher.doFinal(plaintext)
+        return encoder.encodeToString(ciphertext) to encoder.encodeToString(cipher.iv)
+    }
+
+    private fun decryptWithMasterKey(ctKey: String, ivKey: String): ByteArray? {
+        val ctB64 = prefs.getString(ctKey, null) ?: return null
+        val ivB64 = prefs.getString(ivKey, null) ?: return null
+        val key = loadExistingMasterKey() ?: return null
+
+        val ciphertext = decoder.decode(ctB64)
+        val iv = decoder.decode(ivB64)
+        val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+        return cipher.doFinal(ciphertext)
     }
 
     private fun getOrCreateMasterKey(): SecretKey {
@@ -148,6 +183,8 @@ class KeyStoreVault(context: Context) : IdentityVault {
         private const val PREFS_NAME = "agyremote_vault_prefs"
         private const val KEY_CLIENT_PRIV_CT = "c_static_priv_ct"
         private const val KEY_CLIENT_PRIV_IV = "c_static_priv_iv"
+        private const val KEY_SESSION_COOKIE_CT = "session_cookie_ct"
+        private const val KEY_SESSION_COOKIE_IV = "session_cookie_iv"
         private const val KEY_SERVER_PUB = "server_pub"
         private const val KEY_DEVICE_ID = "device_id"
         private const val KEY_HOST = "host"

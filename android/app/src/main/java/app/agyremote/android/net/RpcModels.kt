@@ -34,6 +34,7 @@ object RpcMethod {
 }
 
 object AcpEventKind {
+    const val USER_MESSAGE = "user_message"
     const val TEXT_DELTA = "text_delta"
     const val THOUGHT_DELTA = "thought_delta"
     const val TOOL_CALL = "tool_call"

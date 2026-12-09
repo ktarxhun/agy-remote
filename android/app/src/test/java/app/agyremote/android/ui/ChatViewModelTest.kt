@@ -31,6 +31,7 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 import kotlinx.serialization.json.put
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -525,5 +526,303 @@ class ChatViewModelTest {
 
         assertTrue(transport.recordedCalls.any { it.method == RpcMethod.SWAP_SNAPSHOT })
         assertEquals("pro2@example.com", vm.uiState.value.swapSnapshot?.activeEmail)
+    }
+
+    @Test
+    fun selectSessionResumesHistoricalSessionAndReplaysEventsIntoTimeline() = runTest {
+        val transport = FakeChatRpcTransport()
+        transport.rpcHandler = { method, params ->
+            when (method) {
+                RpcMethod.REPLAY -> {
+                    val tid = params.jsonObject["thread_id"]?.jsonPrimitive?.content
+                    if (tid == "conv-hist-2") {
+                        Result.success(buildJsonObject { put("events", buildJsonArray { }) })
+                    } else if (tid == "thr-hist-resumed-2") {
+                        Result.success(buildJsonObject {
+                            put("events", buildJsonArray {
+                                add(buildJsonObject {
+                                    put("event_id", 1L)
+                                    put("session_id", "conv-hist-2")
+                                    put("thread_id", "thr-hist-resumed-2")
+                                    put("timestamp", "2026-12-08T19:00:00Z")
+                                    put("kind", AcpEventKind.USER_MESSAGE)
+                                    put("payload", buildJsonObject { put("text", "Merhaba gecmis") })
+                                })
+                                add(buildJsonObject {
+                                    put("event_id", 2L)
+                                    put("session_id", "conv-hist-2")
+                                    put("thread_id", "thr-hist-resumed-2")
+                                    put("timestamp", "2026-12-08T19:00:01Z")
+                                    put("kind", AcpEventKind.THOUGHT_DELTA)
+                                    put("payload", buildJsonObject { put("delta", "Inceliyorum") })
+                                })
+                                add(buildJsonObject {
+                                    put("event_id", 3L)
+                                    put("session_id", "conv-hist-2")
+                                    put("thread_id", "thr-hist-resumed-2")
+                                    put("timestamp", "2026-12-08T19:00:02Z")
+                                    put("kind", AcpEventKind.TOOL_CALL)
+                                    put("payload", buildJsonObject {
+                                        put("toolCallId", "tc-h1")
+                                        put("title", "Dosya oku")
+                                        put("kind", "read")
+                                        put("status", "running")
+                                    })
+                                })
+                                add(buildJsonObject {
+                                    put("event_id", 4L)
+                                    put("session_id", "conv-hist-2")
+                                    put("thread_id", "thr-hist-resumed-2")
+                                    put("timestamp", "2026-12-08T19:00:03Z")
+                                    put("kind", AcpEventKind.TOOL_RESULT)
+                                    put("payload", buildJsonObject {
+                                        put("toolCallId", "tc-h1")
+                                        put("status", "completed")
+                                        put("output", "ok")
+                                    })
+                                })
+                                add(buildJsonObject {
+                                    put("event_id", 5L)
+                                    put("session_id", "conv-hist-2")
+                                    put("thread_id", "thr-hist-resumed-2")
+                                    put("timestamp", "2026-12-08T19:00:04Z")
+                                    put("kind", AcpEventKind.TEXT_DELTA)
+                                    put("payload", buildJsonObject { put("delta", "Tamamlandi") })
+                                })
+                                add(buildJsonObject {
+                                    put("event_id", 6L)
+                                    put("session_id", "conv-hist-2")
+                                    put("thread_id", "thr-hist-resumed-2")
+                                    put("timestamp", "2026-12-08T19:00:05Z")
+                                    put("kind", AcpEventKind.TURN_DONE)
+                                    put("payload", buildJsonObject { put("stop_reason", "end_turn") })
+                                })
+                            })
+                        })
+                    } else {
+                        Result.success(buildJsonObject { put("events", buildJsonArray { }) })
+                    }
+                }
+                RpcMethod.SESSIONS_RESUME -> Result.success(buildJsonObject {
+                    put("session", buildJsonObject {
+                        put("thread_id", "thr-hist-resumed-2")
+                        put("conversation_id", "conv-hist-2")
+                        put("project_path", "/workspace/agy-remote")
+                        put("title", "Tarihsel Oturum")
+                        put("status", SessionStatus.IDLE)
+                    })
+                })
+                else -> Result.success(buildJsonObject { put("ok", true) })
+            }
+        }
+
+        val vm = ChatViewModel(transport = transport)
+        val current = SessionSummary(threadId = "thr-cur", title = "Guncel", status = SessionStatus.IDLE)
+        val historical = SessionSummary(
+            threadId = "conv-hist-2",
+            conversationId = "conv-hist-2",
+            projectPath = "/workspace/agy-remote",
+            title = "Tarihsel Oturum",
+            status = SessionStatus.IDLE
+        )
+        vm.seedSessionsForTest(listOf(current, historical), activeThreadId = "thr-cur")
+
+        vm.selectSession("conv-hist-2")
+
+        val resumeIdx = transport.recordedCalls.indexOfFirst { it.method == RpcMethod.SESSIONS_RESUME }
+        val replayResumedIdx = transport.recordedCalls.indexOfFirst {
+            it.method == RpcMethod.REPLAY &&
+                it.params.jsonObject["thread_id"]?.jsonPrimitive?.content == "thr-hist-resumed-2"
+        }
+        assertTrue("sessions.resume must be called", resumeIdx >= 0)
+        assertTrue("replay on resumed threadId must be called after sessions.resume", replayResumedIdx > resumeIdx)
+        assertEquals(0L, transport.recordedCalls[replayResumedIdx].params.jsonObject["after_event_id"]?.jsonPrimitive?.long)
+
+        val state = vm.uiState.value
+        assertFalse(state.isLoadingSession)
+        assertFalse(state.isStreaming)
+        assertEquals("thr-hist-resumed-2", state.activeThread?.threadId)
+        assertEquals(6L, transport.trackedThreads["thr-hist-resumed-2"])
+
+        assertEquals(4, state.timelineItems.size)
+        val userMsg = state.timelineItems[0] as TimelineItem.UserMessage
+        assertEquals("Merhaba gecmis", userMsg.text)
+        val thinking = state.timelineItems[1] as TimelineItem.Thinking
+        assertEquals("Inceliyorum", thinking.content)
+        assertFalse(thinking.isStreaming)
+        val tool = state.timelineItems[2] as TimelineItem.ToolCall
+        assertEquals("tc-h1", tool.toolCallId)
+        assertEquals("completed", tool.status)
+        val md = state.timelineItems[3] as TimelineItem.AssistantMarkdown
+        assertEquals("Tamamlandi", md.markdown)
+        assertFalse(md.isStreaming)
+    }
+
+    @Test
+    fun selectSessionFailureOnResumeSurfacesErrorAndAllowsRetry() = runTest {
+        val transport = FakeChatRpcTransport()
+        var failResume = true
+        transport.rpcHandler = { method, params ->
+            when (method) {
+                RpcMethod.REPLAY -> {
+                    val tid = params.jsonObject["thread_id"]?.jsonPrimitive?.content
+                    if (tid == "thr-retry-ok") {
+                        Result.success(buildJsonObject {
+                            put("events", buildJsonArray {
+                                add(buildJsonObject {
+                                    put("event_id", 1L)
+                                    put("session_id", "conv-hist-retry")
+                                    put("thread_id", "thr-retry-ok")
+                                    put("timestamp", "2026-12-08T19:00:00Z")
+                                    put("kind", AcpEventKind.USER_MESSAGE)
+                                    put("payload", buildJsonObject { put("text", "Tekrar deneme mesaji") })
+                                })
+                            })
+                        })
+                    } else {
+                        Result.success(buildJsonObject { put("events", buildJsonArray { }) })
+                    }
+                }
+                RpcMethod.SESSIONS_RESUME -> {
+                    if (failResume) {
+                        Result.failure(RuntimeException("daemon busy"))
+                    } else {
+                        Result.success(buildJsonObject {
+                            put("session", buildJsonObject {
+                                put("thread_id", "thr-retry-ok")
+                                put("conversation_id", "conv-hist-retry")
+                                put("project_path", "/workspace/agy-remote")
+                                put("title", "Retry Oturum")
+                                put("status", SessionStatus.IDLE)
+                            })
+                        })
+                    }
+                }
+                else -> Result.success(buildJsonObject { put("ok", true) })
+            }
+        }
+
+        val vm = ChatViewModel(transport = transport)
+        val historical = SessionSummary(
+            threadId = "conv-hist-retry",
+            conversationId = "conv-hist-retry",
+            projectPath = "/workspace/agy-remote",
+            title = "Retry Oturum",
+            status = SessionStatus.IDLE
+        )
+        vm.seedSessionsForTest(listOf(historical), activeThreadId = "conv-hist-retry")
+
+        // First tap fails
+        vm.selectSession("conv-hist-retry")
+        assertFalse(vm.uiState.value.isLoadingSession)
+        assertTrue(vm.uiState.value.errorMessage?.contains("daemon busy") == true)
+        assertTrue(vm.uiState.value.timelineItems.isEmpty())
+
+        // Second tap on same active thread retries and succeeds
+        failResume = false
+        vm.selectSession("conv-hist-retry")
+        assertNull(vm.uiState.value.errorMessage)
+        assertFalse(vm.uiState.value.isLoadingSession)
+        assertEquals("thr-retry-ok", vm.uiState.value.activeThread?.threadId)
+        val userMsg = vm.uiState.value.timelineItems.filterIsInstance<TimelineItem.UserMessage>().single()
+        assertEquals("Tekrar deneme mesaji", userMsg.text)
+    }
+
+    @Test
+    fun selectSessionAppliesHistoricalReplayEvenIfLiveHigherEventArrivedFirst() = runTest {
+        val transport = FakeChatRpcTransport()
+        transport.rpcHandler = { method, params ->
+            when (method) {
+                RpcMethod.REPLAY -> {
+                    val tid = params.jsonObject["thread_id"]?.jsonPrimitive?.content
+                    if (tid == "conv-race-1") {
+                        val afterId = params.jsonObject["after_event_id"]?.jsonPrimitive?.long ?: 0L
+                        val resumedAlready = transport.recordedCalls.any { it.method == RpcMethod.SESSIONS_RESUME }
+                        if (!resumedAlready) {
+                            Result.success(buildJsonObject { put("events", buildJsonArray { }) })
+                        } else {
+                            assertEquals(0L, afterId)
+                            Result.success(buildJsonObject {
+                                put("events", buildJsonArray {
+                                    add(buildJsonObject {
+                                        put("event_id", 1L)
+                                        put("session_id", "conv-race-1")
+                                        put("thread_id", "conv-race-1")
+                                        put("timestamp", "2026-12-08T19:00:00Z")
+                                        put("kind", AcpEventKind.USER_MESSAGE)
+                                        put("payload", buildJsonObject { put("text", "Eski soru") })
+                                    })
+                                    add(buildJsonObject {
+                                        put("event_id", 2L)
+                                        put("session_id", "conv-race-1")
+                                        put("thread_id", "conv-race-1")
+                                        put("timestamp", "2026-12-08T19:00:01Z")
+                                        put("kind", AcpEventKind.TEXT_DELTA)
+                                        put("payload", buildJsonObject { put("delta", "Eski cevap") })
+                                    })
+                                    add(buildJsonObject {
+                                        put("event_id", 3L)
+                                        put("session_id", "conv-race-1")
+                                        put("thread_id", "conv-race-1")
+                                        put("timestamp", "2026-12-08T19:00:02Z")
+                                        put("kind", AcpEventKind.TURN_DONE)
+                                        put("payload", buildJsonObject { put("stop_reason", "history_replay") })
+                                    })
+                                    add(buildJsonObject {
+                                        put("event_id", 4L)
+                                        put("session_id", "conv-race-1")
+                                        put("thread_id", "conv-race-1")
+                                        put("timestamp", "2026-12-08T19:00:03Z")
+                                        put("kind", AcpEventKind.CONFIG_OPTIONS)
+                                        put("payload", buildJsonObject { put("config_options", buildJsonArray { }) })
+                                    })
+                                })
+                            })
+                        }
+                    } else {
+                        Result.success(buildJsonObject { put("events", buildJsonArray { }) })
+                    }
+                }
+                RpcMethod.SESSIONS_RESUME -> {
+                    // Simulate live push event_id=4 arriving BEFORE sessions.resume RPC response completes.
+                    transport.emitAcp(
+                        threadId = "conv-race-1",
+                        eventId = 4L,
+                        kind = AcpEventKind.CONFIG_OPTIONS,
+                        payload = buildJsonObject { put("config_options", buildJsonArray { }) },
+                    )
+                    Result.success(buildJsonObject {
+                        put("session", buildJsonObject {
+                            put("thread_id", "conv-race-1")
+                            put("conversation_id", "conv-race-1")
+                            put("project_path", "/workspace/agy-remote")
+                            put("title", "Race Oturum")
+                            put("status", SessionStatus.IDLE)
+                        })
+                    })
+                }
+                else -> Result.success(buildJsonObject { put("ok", true) })
+            }
+        }
+
+        val vm = ChatViewModel(transport = transport)
+        val other = SessionSummary(threadId = "thr-other", title = "Diger", status = SessionStatus.IDLE)
+        val historical = SessionSummary(
+            threadId = "conv-race-1",
+            conversationId = "conv-race-1",
+            projectPath = "/workspace/agy-remote",
+            title = "Race Oturum",
+            status = SessionStatus.IDLE,
+        )
+        vm.seedSessionsForTest(listOf(other, historical), activeThreadId = "thr-other")
+
+        vm.selectSession("conv-race-1")
+
+        val state = vm.uiState.value
+        assertFalse(state.isLoadingSession)
+        assertEquals(2, state.timelineItems.size)
+        assertEquals("Eski soru", (state.timelineItems[0] as TimelineItem.UserMessage).text)
+        assertEquals("Eski cevap", (state.timelineItems[1] as TimelineItem.AssistantMarkdown).markdown)
+        assertEquals(4L, transport.trackedThreads["conv-race-1"])
     }
 }

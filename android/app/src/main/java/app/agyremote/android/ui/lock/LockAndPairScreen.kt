@@ -84,6 +84,9 @@ fun LockAndPairScreen(
     onUnlockClick: () -> Unit,
     onResetPairing: () -> Unit,
     onDismissError: () -> Unit,
+    isAutoConnecting: Boolean = false,
+    hasSavedCookie: Boolean = false,
+    onRetryCookieClick: (() -> Unit)? = null,
     healthChecker: (suspend (String) -> Boolean)? = null,
 ) {
     val colors = AgyTheme.colors
@@ -97,7 +100,7 @@ fun LockAndPairScreen(
     var healthState by remember { mutableStateOf(HealthCheckState.IDLE) }
     var healthTick by remember { mutableIntStateOf(0) }
 
-    val effectiveBusy = isBusy || localBusy
+    val effectiveBusy = isBusy || localBusy || isAutoConnecting
     val effectiveError = localError ?: errorMessage
 
     LaunchedEffect(pairedHost, healthTick) {
@@ -188,10 +191,10 @@ fun LockAndPairScreen(
                         color = colors.textPrimary,
                     )
                     Text(
-                        text = if (isPaired) {
-                            "Çalışma alanınız kilitli. Oturum anahtarını açmak için Passkey doğrulaması yapın."
-                        } else {
-                            "Bilgisayarınızdaki Antigravity oturumlarına uçtan uca şifreli erişim için cihazınızı eşleştirin."
+                        text = when {
+                            isPaired && isAutoConnecting -> "Kayıtlı oturumunuz ile güvenli bağlantı kuruluyor."
+                            isPaired -> "Çalışma alanınız kilitli. Oturum anahtarını açmak için doğrulama yapın."
+                            else -> "Bilgisayarınızdaki Antigravity oturumlarına uçtan uca şifreli erişim için cihazınızı eşleştirin."
                         },
                         style = AgyTypography.body,
                         color = colors.textSecondary,
@@ -279,37 +282,128 @@ fun LockAndPairScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 if (isPaired) {
-                    Button(
-                        onClick = {
-                            localError = null
-                            onUnlockClick()
-                        },
-                        enabled = !effectiveBusy,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(54.dp),
-                        shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = colors.accent,
-                            contentColor = colors.onAccent,
-                        ),
-                    ) {
-                        if (effectiveBusy) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(20.dp),
-                                strokeWidth = 2.dp,
-                                color = colors.onAccent,
-                            )
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Text("Doğrulanıyor...", style = AgyTypography.title)
-                        } else {
+                    if (isAutoConnecting) {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = colors.surface.copy(alpha = 0.94f),
+                            border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.5f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(54.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 16.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center,
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(20.dp),
+                                    strokeWidth = 2.dp,
+                                    color = colors.accent,
+                                )
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Text(
+                                    text = "Kayıtlı oturum ile bağlanılıyor...",
+                                    style = AgyTypography.title,
+                                    color = colors.textPrimary,
+                                )
+                            }
+                        }
+                    } else if (hasSavedCookie && onRetryCookieClick != null) {
+                        Button(
+                            onClick = {
+                                localError = null
+                                onRetryCookieClick()
+                            },
+                            enabled = !effectiveBusy,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(54.dp),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.accent,
+                                contentColor = colors.onAccent,
+                            ),
+                        ) {
+                            if (effectiveBusy) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(20.dp),
+                                    strokeWidth = 2.dp,
+                                    color = colors.onAccent,
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text("Doğrulanıyor...", style = AgyTypography.title)
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(22.dp),
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text("Kayıtlı Oturumla Bağlan", style = AgyTypography.title)
+                            }
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                localError = null
+                                onUnlockClick()
+                            },
+                            enabled = !effectiveBusy,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(50.dp),
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, colors.border),
+                        ) {
                             Icon(
                                 imageVector = Icons.Rounded.Fingerprint,
                                 contentDescription = null,
-                                modifier = Modifier.size(22.dp),
+                                tint = colors.textPrimary,
+                                modifier = Modifier.size(20.dp),
                             )
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Text("Passkey ile Kilidi Aç", style = AgyTypography.title)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Passkey ile Kilidi Aç",
+                                style = AgyTypography.title,
+                                color = colors.textPrimary,
+                            )
+                        }
+                    } else {
+                        Button(
+                            onClick = {
+                                localError = null
+                                onUnlockClick()
+                            },
+                            enabled = !effectiveBusy,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(54.dp),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.accent,
+                                contentColor = colors.onAccent,
+                            ),
+                        ) {
+                            if (effectiveBusy) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(20.dp),
+                                    strokeWidth = 2.dp,
+                                    color = colors.onAccent,
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text("Doğrulanıyor...", style = AgyTypography.title)
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.Fingerprint,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(22.dp),
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text("Passkey ile Kilidi Aç", style = AgyTypography.title)
+                            }
                         }
                     }
 

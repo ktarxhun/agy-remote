@@ -33,6 +33,10 @@ import kotlin.coroutines.resumeWithException
 
 class HandshakeVerificationException(message: String) : SecurityException(message)
 
+class CookieMissingException(message: String) : IllegalStateException(message)
+
+class CookieRejectedException(message: String) : IllegalStateException(message)
+
 class HttpStatusException(val code: Int, val responseBody: String) :
     IOException("HTTP $code: $responseBody")
 
@@ -139,10 +143,20 @@ class PairingClient(
     )
 
     @Serializable
+    private data class CookieBeginResponseDto(
+        val handshake_id: String,
+        val s_eph: String,
+        val challenge: String,
+        val handshake_tag: String
+    )
+
+    @Serializable
     private data class AuthFinishPlainDto(
         val sid: String,
         val resume_token: String,
-        val expires_at: String
+        val expires_at: String,
+        val session_cookie: String? = null,
+        val cookie_expires_at: String? = null
     )
 
     @Serializable
@@ -150,6 +164,17 @@ class PairingClient(
         val sid: String,
         val expires_at: String
     )
+
+    fun hasSavedSessionCookie(): Boolean {
+        if (vault.loadPairedIdentity() == null) return false
+        val cookie = vault.loadSessionCookie() ?: return false
+        cookie.fill(0)
+        return true
+    }
+
+    fun clearSavedSessionCookie() {
+        vault.clearSessionCookie()
+    }
 
     fun parseQr(raw: String): Result<PairingQrPayload> = runCatching {
         val trimmed = raw.trim()
@@ -284,28 +309,16 @@ class PairingClient(
                 ?: throw IllegalArgumentException("webauthn_options içinde challenge eksik")
             val challenge = decodeBase64Url(challengeB64)
 
-            val derived = E2eeEngine.deriveClientSession(
+            val derived = deriveAndVerifyHandshakeKeys(
                 cStaticPriv = cStaticPriv,
-                cEphPriv = cEphKP.privateKey,
+                cEphKP = cEphKP,
                 sStaticPub = identity.serverPub,
                 sEphPub = sEphPub,
-                challenge = challenge
-            )
-            sessionKeys = derived
-
-            val verified = E2eeEngine.verifyHandshakeTag(
-                tagKey = derived.tagKey,
                 deviceId = identity.deviceId,
-                cEphPub = cEphKP.publicKey,
-                sEphPub = sEphPub,
                 challenge = challenge,
                 tag = tag
             )
-            derived.tagKey.fill(0)
-
-            if (!verified) {
-                throw HandshakeVerificationException("El sıkışma doğrulama etiketi geçersiz")
-            }
+            sessionKeys = derived
 
             // Long-lived static & ephemeral privates are no longer needed once keys are derived.
             cStaticPriv.fill(0)
@@ -333,22 +346,8 @@ class PairingClient(
             hsCipher = null
 
             val sessionDto = json.decodeFromString(AuthFinishPlainDto.serializer(), plainSession)
-            val wsCipher = FrameCipher(
-                sid = sessionDto.sid,
-                sendKey = derived.clientToServer,
-                recvKey = derived.serverToClient
-            )
-
-            val active = ActiveClientSession(
-                host = identity.host,
-                deviceId = identity.deviceId,
-                sid = sessionDto.sid,
-                resumeToken = sessionDto.resume_token,
-                expiresAt = Instant.parse(sessionDto.expires_at),
-                rootKeys = derived,
-                wsCipher = wsCipher,
-                resumeSeq = 0L
-            )
+            persistOptionalSessionCookie(sessionDto.session_cookie)
+            val active = buildActiveSession(identity.host, identity.deviceId, sessionDto, derived)
             sessionKeys = null
             Result.success(active)
         } catch (ce: CancellationException) {
@@ -363,6 +362,181 @@ class PairingClient(
             cStaticPriv.fill(0)
             cEphKP.wipe()
         }
+    }
+
+    /**
+     * Authenticates using a persisted encrypted session cookie over a fresh 3-DH handshake
+     * without prompting the user for Passkey verification.
+     */
+    suspend fun loginWithCookie(): Result<ActiveClientSession> {
+        val identity = vault.loadPairedIdentity()
+            ?: return Result.failure(CookieMissingException("Eşleştirilmiş cihaz bulunamadı"))
+        val cookieBytes = vault.loadSessionCookie()
+            ?: return Result.failure(CookieMissingException("Kayıtlı oturum çerezi bulunamadı"))
+        val cStaticPriv = vault.loadClientStaticPrivateKey()
+        if (cStaticPriv == null) {
+            cookieBytes.fill(0)
+            return Result.failure(IllegalStateException("Cihaz özel anahtarı bulunamadı"))
+        }
+
+        val cEphKP = E2eeEngine.generateKeyPair()
+        var sessionKeys: SessionKeys? = null
+        var hsCipher: FrameCipher? = null
+
+        return try {
+            val baseUrl = baseUrlBuilder(identity.host)
+            val beginBody = buildJsonObject {
+                put("device_id", identity.deviceId)
+                put("c_eph", b64Enc.encodeToString(cEphKP.publicKey))
+            }.toString()
+
+            val beginRaw = postJson("$baseUrl/api/v1/auth/cookie/begin", beginBody)
+            val beginResp = json.decodeFromString(CookieBeginResponseDto.serializer(), beginRaw)
+
+            val sEphPub = decodeBase64Url(beginResp.s_eph)
+            require(sEphPub.size == E2eeEngine.KEY_SIZE) { "Geçersiz s_eph uzunluğu" }
+            val tag = decodeBase64Url(beginResp.handshake_tag)
+            val challenge = decodeBase64Url(beginResp.challenge)
+
+            val derived = deriveAndVerifyHandshakeKeys(
+                cStaticPriv = cStaticPriv,
+                cEphKP = cEphKP,
+                sStaticPub = identity.serverPub,
+                sEphPub = sEphPub,
+                deviceId = identity.deviceId,
+                challenge = challenge,
+                tag = tag
+            )
+            sessionKeys = derived
+
+            cStaticPriv.fill(0)
+            cEphKP.wipe()
+
+            val handshakeCipher = FrameCipher(
+                sid = beginResp.handshake_id,
+                sendKey = derived.clientToServer,
+                recvKey = derived.serverToClient,
+                sendDir = FrameCipher.DIR_C2S,
+                recvDir = FrameCipher.DIR_S2C
+            )
+            hsCipher = handshakeCipher
+
+            val cookiePayload = buildJsonObject {
+                put("session_cookie", b64Enc.encodeToString(cookieBytes))
+            }.toString().encodeToByteArray()
+            val reqFrame = try {
+                handshakeCipher.encryptWithSeq(0L, cookiePayload)
+            } finally {
+                cookiePayload.fill(0)
+            }
+
+            val finishBody = buildJsonObject {
+                put("handshake_id", beginResp.handshake_id)
+                put("frame", b64Enc.encodeToString(reqFrame))
+            }.toString()
+
+            val finishRaw = postJson("$baseUrl/api/v1/auth/cookie/finish", finishBody)
+            val finishDto = json.decodeFromString(FrameDto.serializer(), finishRaw)
+            val plainSession = handshakeCipher.decryptWithSeq(0L, decodeBase64Url(finishDto.frame)).decodeToString()
+            handshakeCipher.wipe()
+            hsCipher = null
+
+            val sessionDto = json.decodeFromString(AuthFinishPlainDto.serializer(), plainSession)
+            persistOptionalSessionCookie(sessionDto.session_cookie)
+            val active = buildActiveSession(identity.host, identity.deviceId, sessionDto, derived)
+            sessionKeys = null
+            Result.success(active)
+        } catch (ce: CancellationException) {
+            sessionKeys?.wipe()
+            hsCipher?.wipe()
+            throw ce
+        } catch (httpErr: HttpStatusException) {
+            sessionKeys?.wipe()
+            hsCipher?.wipe()
+            if (httpErr.code == 401) {
+                vault.clearSessionCookie()
+                Result.failure(CookieRejectedException("Oturum çerezi geçersiz veya süresi dolmuş"))
+            } else {
+                Result.failure(httpErr)
+            }
+        } catch (t: Throwable) {
+            sessionKeys?.wipe()
+            hsCipher?.wipe()
+            Result.failure(t)
+        } finally {
+            cookieBytes.fill(0)
+            cStaticPriv.fill(0)
+            cEphKP.wipe()
+        }
+    }
+
+    private fun deriveAndVerifyHandshakeKeys(
+        cStaticPriv: ByteArray,
+        cEphKP: app.agyremote.android.crypto.X25519KeyPair,
+        sStaticPub: ByteArray,
+        sEphPub: ByteArray,
+        deviceId: String,
+        challenge: ByteArray,
+        tag: ByteArray
+    ): SessionKeys {
+        val derived = E2eeEngine.deriveClientSession(
+            cStaticPriv = cStaticPriv,
+            cEphPriv = cEphKP.privateKey,
+            sStaticPub = sStaticPub,
+            sEphPub = sEphPub,
+            challenge = challenge
+        )
+        val verified = E2eeEngine.verifyHandshakeTag(
+            tagKey = derived.tagKey,
+            deviceId = deviceId,
+            cEphPub = cEphKP.publicKey,
+            sEphPub = sEphPub,
+            challenge = challenge,
+            tag = tag
+        )
+        derived.tagKey.fill(0)
+        if (!verified) {
+            derived.wipe()
+            throw HandshakeVerificationException("El sıkışma doğrulama etiketi geçersiz")
+        }
+        return derived
+    }
+
+    private fun persistOptionalSessionCookie(rawCookieB64: String?) {
+        if (rawCookieB64.isNullOrBlank()) return
+        val decoded = decodeBase64Url(rawCookieB64)
+        try {
+            if (decoded.isNotEmpty()) {
+                vault.storeSessionCookie(decoded)
+            }
+        } finally {
+            decoded.fill(0)
+        }
+    }
+
+    private fun buildActiveSession(
+        host: String,
+        deviceId: String,
+        sessionDto: AuthFinishPlainDto,
+        derived: SessionKeys
+    ): ActiveClientSession {
+        val wsCipher = FrameCipher(
+            sid = sessionDto.sid,
+            sendKey = derived.clientToServer,
+            recvKey = derived.serverToClient,
+            sendDir = FrameCipher.DIR_C2S,
+            recvDir = FrameCipher.DIR_S2C
+        )
+        return ActiveClientSession(
+            host = host,
+            deviceId = deviceId,
+            sid = sessionDto.sid,
+            resumeToken = sessionDto.resume_token,
+            expiresAt = Instant.parse(sessionDto.expires_at),
+            rootKeys = derived,
+            wsCipher = wsCipher,
+            resumeSeq = 0L
+        )
     }
 
     suspend fun resume(session: ActiveClientSession): Result<ActiveClientSession> {
@@ -435,7 +609,7 @@ class PairingClient(
         }
     }
 
-    suspend fun logout(session: ActiveClientSession) {
+    suspend fun logout(session: ActiveClientSession, revokeCookie: Boolean = true) {
         var logoutKey: ByteArray? = null
         var logoutCipher: FrameCipher? = null
         try {
@@ -451,6 +625,7 @@ class PairingClient(
 
             val payload = buildJsonObject {
                 put("resume_token", session.resumeToken)
+                put("revoke_cookie", revokeCookie)
             }.toString().encodeToByteArray()
             val frame = cipher.encryptWithSeq(0L, payload)
             val reqBody = buildJsonObject {
@@ -466,6 +641,9 @@ class PairingClient(
         } catch (_: Throwable) {
             // Logout HTTP failure must never prevent local RAM key wiping.
         } finally {
+            if (revokeCookie) {
+                runCatching { vault.clearSessionCookie() }
+            }
             logoutKey?.fill(0)
             logoutCipher?.wipe()
             session.wipe()

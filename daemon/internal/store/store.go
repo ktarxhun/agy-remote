@@ -22,16 +22,20 @@ var (
 	ErrDeviceNotFound = errors.New("store: device not found")
 	// ErrInvalidDeviceID is returned when saving or deleting an empty device ID.
 	ErrInvalidDeviceID = errors.New("store: device id must not be empty")
+	// ErrInvalidCookieHash is returned when SetDeviceCookie receives a non-32-byte SHA-256 hash.
+	ErrInvalidCookieHash = errors.New("store: session cookie hash must be 32 bytes")
 )
 
 // PairedDevice represents a paired mobile client and its registered WebAuthn passkey.
 type PairedDevice struct {
-	ID             string    `json:"id"`
-	Name           string    `json:"name"`
-	DevicePub      [32]byte  `json:"device_pub"`
-	CredentialID   []byte    `json:"credential_id"`
-	CredentialJSON []byte    `json:"credential_json"`
-	PairedAt       time.Time `json:"paired_at"`
+	ID                     string    `json:"id"`
+	Name                   string    `json:"name"`
+	DevicePub              [32]byte  `json:"device_pub"`
+	CredentialID           []byte    `json:"credential_id"`
+	CredentialJSON         []byte    `json:"credential_json"`
+	PairedAt               time.Time `json:"paired_at"`
+	SessionCookieHash      []byte    `json:"session_cookie_hash,omitempty"`
+	SessionCookieExpiresAt time.Time `json:"session_cookie_expires_at,omitempty"`
 }
 
 type diskState struct {
@@ -41,12 +45,14 @@ type diskState struct {
 }
 
 type diskDevice struct {
-	ID             string    `json:"id"`
-	Name           string    `json:"name"`
-	DevicePub      string    `json:"device_pub"`
-	CredentialID   string    `json:"credential_id"`
-	CredentialJSON string    `json:"credential_json"`
-	PairedAt       time.Time `json:"paired_at"`
+	ID                     string     `json:"id"`
+	Name                   string     `json:"name"`
+	DevicePub              string     `json:"device_pub"`
+	CredentialID           string     `json:"credential_id"`
+	CredentialJSON         string     `json:"credential_json"`
+	PairedAt               time.Time  `json:"paired_at"`
+	SessionCookieHash      string     `json:"session_cookie_hash,omitempty"`
+	SessionCookieExpiresAt *time.Time `json:"session_cookie_expires_at,omitempty"`
 }
 
 // Store manages thread-safe access and atomic 0600 persistence for daemon state.
@@ -139,6 +145,16 @@ func (s *Store) loadBytes(raw []byte) error {
 		dev.CredentialID = credID
 		dev.CredentialJSON = credJSON
 		dev.PairedAt = dd.PairedAt
+		if dd.SessionCookieHash != "" {
+			cookieHash, err := base64.RawURLEncoding.DecodeString(dd.SessionCookieHash)
+			if err != nil || len(cookieHash) != 32 {
+				return fmt.Errorf("store: invalid session cookie hash for device %q", dd.ID)
+			}
+			dev.SessionCookieHash = cookieHash
+		}
+		if dd.SessionCookieExpiresAt != nil {
+			dev.SessionCookieExpiresAt = dd.SessionCookieExpiresAt.UTC()
+		}
 		s.devices[dev.ID] = dev
 	}
 	return nil
@@ -192,6 +208,59 @@ func (s *Store) UpdateDeviceCredential(id string, credJSON []byte) error {
 	s.devices[id] = updated
 	if err := s.saveLocked(); err != nil {
 		s.devices[id] = prev
+		return err
+	}
+	return nil
+}
+
+// SetDeviceCookie persists a 32-byte SHA-256 session cookie hash and expiration
+// timestamp for an existing paired device atomically.
+func (s *Store) SetDeviceCookie(deviceID string, cookieHash []byte, expiresAt time.Time) error {
+	if deviceID == "" {
+		return ErrInvalidDeviceID
+	}
+	if len(cookieHash) != 32 {
+		return ErrInvalidCookieHash
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	prev, ok := s.devices[deviceID]
+	if !ok {
+		return ErrDeviceNotFound
+	}
+	updated := cloneDevice(prev)
+	updated.SessionCookieHash = bytes.Clone(cookieHash)
+	updated.SessionCookieExpiresAt = expiresAt.UTC()
+	s.devices[deviceID] = updated
+	if err := s.saveLocked(); err != nil {
+		s.devices[deviceID] = prev
+		return err
+	}
+	return nil
+}
+
+// ClearDeviceCookie removes any persisted session cookie hash and expiration
+// for an existing paired device atomically.
+func (s *Store) ClearDeviceCookie(deviceID string) error {
+	if deviceID == "" {
+		return ErrInvalidDeviceID
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	prev, ok := s.devices[deviceID]
+	if !ok {
+		return ErrDeviceNotFound
+	}
+	updated := cloneDevice(prev)
+	updated.SessionCookieHash = nil
+	updated.SessionCookieExpiresAt = time.Time{}
+	s.devices[deviceID] = updated
+	if err := s.saveLocked(); err != nil {
+		s.devices[deviceID] = prev
 		return err
 	}
 	return nil
@@ -252,14 +321,22 @@ func (s *Store) saveLocked() error {
 
 	diskDevs := make([]diskDevice, 0, len(devices))
 	for _, d := range devices {
-		diskDevs = append(diskDevs, diskDevice{
+		dd := diskDevice{
 			ID:             d.ID,
 			Name:           d.Name,
 			DevicePub:      base64.RawURLEncoding.EncodeToString(d.DevicePub[:]),
 			CredentialID:   base64.RawURLEncoding.EncodeToString(d.CredentialID),
 			CredentialJSON: base64.RawURLEncoding.EncodeToString(d.CredentialJSON),
 			PairedAt:       d.PairedAt.UTC(),
-		})
+		}
+		if len(d.SessionCookieHash) > 0 {
+			dd.SessionCookieHash = base64.RawURLEncoding.EncodeToString(d.SessionCookieHash)
+		}
+		if !d.SessionCookieExpiresAt.IsZero() {
+			exp := d.SessionCookieExpiresAt.UTC()
+			dd.SessionCookieExpiresAt = &exp
+		}
+		diskDevs = append(diskDevs, dd)
 	}
 
 	ds := diskState{
@@ -315,6 +392,7 @@ func (s *Store) saveLocked() error {
 func cloneDevice(d PairedDevice) PairedDevice {
 	d.CredentialID = bytes.Clone(d.CredentialID)
 	d.CredentialJSON = bytes.Clone(d.CredentialJSON)
+	d.SessionCookieHash = bytes.Clone(d.SessionCookieHash)
 	return d
 }
 

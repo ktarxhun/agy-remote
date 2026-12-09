@@ -49,3 +49,8 @@ cd edge-assetlinks && node --test src/index.test.ts
 # Android unit tests and release APK build
 cd android && ./gradlew :app:testDebugUnitTest :app:assembleRelease
 ```
+
+## Decision Log
+
+- `[Antigravity, 2026-12-09]` Persistent session cookie authentication (`/api/v1/auth/cookie/begin`, `/api/v1/auth/cookie/finish`): Passkey login issues a 32-byte sliding 30-day `session_cookie` stored as SHA-256 hash in daemon `state.json` (`0600`) and AES-256-GCM encrypted in Android `KeyStoreVault`. Reconnects and 12h session expiry preserve the cookie (`revokeCookie = false`), while explicit sign-out or unpair revokes it (`revokeCookie = true`). Default auto-lock is off (`AUTO_LOCK_OFF = -1`).
+- `[Antigravity, 2026-12-09]` Historical chat replay: `acp.Supervisor.ResumeSession` captures `session/load` history (including `user_message_chunk`, nested `tool_call` content, `turn_done`, and `config_options`) into the per-thread ring buffer without racing live pushes ahead of `replay(0)`. `desktop.Watcher` skips zero-step transcripts and caps initial reads to the latest 400 entries / 4 MiB tail.
